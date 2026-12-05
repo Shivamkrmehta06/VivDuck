@@ -55,7 +55,7 @@ cd app && flutter test --dart-define=API_BASE_URL=mock   # app tests use bundled
 One Docker image builds the web app and serves it with the API on one port.
 
 ```bash
-docker build -t vivduck .
+docker build -t vivduck 
 docker run -p 8000:8000 -e LLM_API_KEY=your-key -v vivduck-data:/data vivduck
 ```
 
