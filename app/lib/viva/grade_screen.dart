@@ -111,8 +111,8 @@ class GradeScreen extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(height: 20),
-                  if (grade.review.needsReview) ...[
-                    ReviewBanner(review: grade.review),
+                  if (grade.review.forStudent.needsReview) ...[
+                    ReviewBanner(review: grade.review.forStudent),
                     const SizedBox(height: 16),
                   ],
                   if (phone) ...[

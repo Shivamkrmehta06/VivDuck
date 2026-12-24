@@ -2,14 +2,16 @@
   "title": "Answer a Follow-up Question",
   "method": "POST",
   "path": "/sessions/{session_id}/turn",
-  "notes": "Three follow-ups in a fixed order: probe (the weakest rubric point), what_if, trap. The trap is a false claim the AI writes for this student from the question and their answers, checked by a second AI call to be clearly false; the question's stored claim is used only if no claim passes or the AI is unavailable. The session keeps the claim it asked, and the report judges the reply against it. round counts follow-up answers received. The third answer returns done true and question null; the report is then ready.",
+  "notes": "Three follow-ups in a fixed order: probe (the weakest rubric point), what_if, trap. The trap is a false claim the AI writes for this student from the question and their answers, checked by a second AI call to be clearly false; the question's stored claim is used only if no claim passes or the AI is unavailable. The session keeps the claim it asked, and the report judges the reply against it. round counts follow-up answers received. The third answer returns done true and question null; the report is then ready. away (optional) is time away from the app while writing this reply; it adds to the session totals, and a hidden AI phrase in the reply is checked too (see 01). time_limit_s is the time for the next follow-up (null when done), from its complexity: a base for its type (probe 60 s, trap 75 s, what_if 90 s) scaled by the question's marks / 10 (0.8 to 1.5), plus 0.4 s per word to read it, rounded up to 15 s and kept between 45 and 180 s. The server times each reply from when it sent the question, except the first follow-up, whose clock starts when the app calls POST /sessions/{session_id}/start as the student opens the follow-ups (only the first call counts; it returns time_limit_s and started_at), so time spent reading the grade isn't counted; a reply more than 5 s over the limit is late and adds a teacher-only slow_reply review reason. Late replies are accepted.",
   "request": {
     "text": "If it isn't sorted, throwing away half the list could throw away the target.",
-    "pasted": false
+    "pasted": false,
+    "away": { "count": 0, "ms": 0 }
   },
   "response": {
     "question": "What happens if the value you are looking for appears several times in the list?",
     "question_type": "what_if",
+    "time_limit_s": 105,
     "round": 1,
     "done": false
   },

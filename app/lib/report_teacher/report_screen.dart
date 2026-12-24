@@ -16,6 +16,17 @@ import 'charts.dart';
 import 'rubric_points.dart';
 import 'teacher_screen.dart';
 
+String _typeName(String type) => switch (type) {
+  'what_if' => 'What-if',
+  'trap' => 'Trap',
+  _ => 'Probe',
+};
+
+bool get _isTeacher => Auth.instance.user?.isTeacher ?? false;
+
+/// Teachers see every review reason; students don't see the integrity ones.
+Review _review(Report r) => _isTeacher ? r.review : r.review.forStudent;
+
 class ReportScreen extends StatefulWidget {
   final String sessionId;
 
@@ -43,8 +54,10 @@ class _ReportScreenState extends State<ReportScreen> {
         if (widget.remember) RecentVivas.instance.add(report);
         return report;
       } on ApiException catch (e) {
-        if (e.status != 409 || attempt >= 5) rethrow;
-        await Future.delayed(const Duration(seconds: 2));
+        // Checked every second (up to ~10 s), so a report that is ready
+        // shows as soon as it is.
+        if (e.status != 409 || attempt >= 10) rethrow;
+        await Future.delayed(const Duration(seconds: 1));
       }
     }
   }
@@ -92,7 +105,7 @@ class _ReportScreenState extends State<ReportScreen> {
                   ),
                   Expanded(
                     child: AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 400),
+                      duration: const Duration(milliseconds: 220),
                       child: body,
                     ),
                   ),
@@ -150,8 +163,8 @@ class _ReportBody extends StatelessWidget {
           children: [
             FadeSlideIn(child: _Header(report: report)),
             const SizedBox(height: 24),
-            if (report.review.needsReview) ...[
-              ReviewBanner(review: report.review),
+            if (_review(report).needsReview) ...[
+              ReviewBanner(review: _review(report)),
               const SizedBox(height: 24),
             ],
             if (desktop)
@@ -346,6 +359,40 @@ class _ScoreCard extends StatelessWidget {
             '${report.pasteFlags} pasted answer${report.pasteFlags == 1 ? '' : 's'}',
             color: VD.partial,
             icon: Icons.content_paste_rounded,
+          ),
+        ],
+        if (_isTeacher && report.aiTrap) ...[
+          const SizedBox(height: 10),
+          const Pill(
+            'AI trap phrase found',
+            color: VD.missing,
+            icon: Icons.smart_toy_outlined,
+          ),
+        ],
+        if (_isTeacher && report.followUpTimes.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            alignment: WrapAlignment.center,
+            children: [
+              for (final f in report.followUpTimes)
+                Pill(
+                  '${_typeName(f.type)} ${f.seconds} s / ${f.limitS} s',
+                  color: f.late ? VD.missing : VD.solid,
+                  icon: f.late
+                      ? Icons.timer_off_outlined
+                      : Icons.timer_outlined,
+                ),
+            ],
+          ),
+        ],
+        if (_isTeacher && report.leftCount > 0) ...[
+          const SizedBox(height: 10),
+          Pill(
+            'Left the app ${report.leftCount}× · ${(report.awayMs / 1000).round()} s',
+            color: VD.partial,
+            icon: Icons.tab_unselected_rounded,
           ),
         ],
       ],

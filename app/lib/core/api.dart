@@ -7,19 +7,24 @@ import 'package:flutter/foundation.dart'
         TargetPlatform,
         ValueNotifier,
         defaultTargetPlatform,
+        kDebugMode,
         kIsWeb,
         kReleaseMode;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:http/http.dart' as http;
 
 import 'auth.dart';
+import 'integrity.dart';
 import 'mock_grader.dart';
 import 'models.dart';
 
 /// Base URL of the backend. The app always talks to a real server unless it
 /// is built with --dart-define=API_BASE_URL=mock (offline fixtures, for tests).
 ///   (not set)    web release: the server that served the page;
-///                debug: the local server (Android emulator: 10.0.2.2)
+///                debug: the local server on port 8000. On Android (a phone
+///                over USB or an emulator) run `adb reverse tcp:8000
+///                tcp:8000` first, so the device's localhost:8000 is this
+///                computer's.
 ///   same-origin  the server that served the page
 ///   any URL      that server, e.g. https://vivduck.onrender.com
 const _apiBaseUrlDefine = String.fromEnvironment('API_BASE_URL');
@@ -32,10 +37,19 @@ final String apiBaseUrl = switch (_apiBaseUrlDefine) {
 
 String _defaultServer() {
   if (kIsWeb) return kReleaseMode ? Uri.base.origin : 'http://localhost:8000';
-  if (defaultTargetPlatform == TargetPlatform.android) {
-    return 'http://10.0.2.2:8000';
-  }
+  // Android included: 10.0.2.2 only exists inside the emulator, while
+  // `adb reverse` works for real phones and emulators alike.
   return 'http://localhost:8000';
+}
+
+/// The message when the server can't be reached. A development build on an
+/// Android device also says how to fix the usual cause: the USB forwarding
+/// that `adb reverse` sets up is lost whenever the phone reconnects.
+String unreachableMessage(String place) {
+  final android = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  final local = apiBaseUrl.contains('localhost');
+  return "Can't reach the $place. Check your connection and try again."
+      '${kDebugMode && android && local ? ' (Developer: run "adb reverse tcp:8000 tcp:8000" with the phone plugged in.)' : ''}';
 }
 
 /// Bumped whenever a teacher publishes or removes a question, so open
@@ -72,22 +86,31 @@ class ApiException implements Exception {
 
 abstract class VivaApi {
   Future<List<Question>> getQuestions();
+
+  /// For the student's own question pass [questionText] (or nothing, to have
+  /// the question read from the page) instead of a set question's id.
   Future<Transcription> transcribe(
-    String questionId,
+    String? questionId,
     Uint8List image,
-    String mimeType,
-  );
+    String mimeType, {
+    String? questionText,
+  });
 
   /// Several pages, or a PDF, read in order as one answer.
   Future<Transcription> transcribeDocument(
-    String questionId,
-    List<UploadPage> pages,
-  );
+    String? questionId,
+    List<UploadPage> pages, {
+    String? questionText,
+  });
   Future<CreateSessionResponse> createSession(CreateSessionRequest req);
+
+  /// The student opened the follow-ups: the first one's clock starts (02).
+  Future<void> startFollowUps(String sessionId);
   Future<TurnResponse> submitTurn(
     String sessionId,
     String text, {
     required bool pasted,
+    Away? away,
   });
   Future<Report> getReport(String sessionId);
   Future<TeacherSummary> getTeacherSummary();
@@ -156,9 +179,7 @@ class HttpVivaApi implements VivaApi {
     try {
       res = await call().timeout(timeout);
     } catch (_) {
-      throw const ApiException(
-        "Can't reach the server. Check your connection and try again.",
-      );
+      throw ApiException(unreachableMessage('server'));
     }
     Map<String, dynamic>? body;
     try {
@@ -234,12 +255,14 @@ class HttpVivaApi implements VivaApi {
 
   @override
   Future<Transcription> transcribe(
-    String questionId,
+    String? questionId,
     Uint8List image,
-    String mimeType,
-  ) async => Transcription.fromJson(
+    String mimeType, {
+    String? questionText,
+  }) async => Transcription.fromJson(
     await _post('/transcribe', {
-      'question_id': questionId,
+      'question_id': ?questionId,
+      'question_text': ?questionText,
       'image_base64': base64Encode(image),
       'mime_type': mimeType,
     }),
@@ -247,11 +270,13 @@ class HttpVivaApi implements VivaApi {
 
   @override
   Future<Transcription> transcribeDocument(
-    String questionId,
-    List<UploadPage> pages,
-  ) async => Transcription.fromJson(
+    String? questionId,
+    List<UploadPage> pages, {
+    String? questionText,
+  }) async => Transcription.fromJson(
     await _post('/transcribe', {
-      'question_id': questionId,
+      'question_id': ?questionId,
+      'question_text': ?questionText,
       'pages': [for (final p in pages) p.toJson()],
     }, timeout: _slow),
   );
@@ -259,6 +284,11 @@ class HttpVivaApi implements VivaApi {
   @override
   Future<CreateSessionResponse> createSession(CreateSessionRequest req) async =>
       CreateSessionResponse.fromJson(await _post('/sessions', req.toJson()));
+
+  @override
+  Future<void> startFollowUps(String sessionId) async {
+    await _post('/sessions/$sessionId/start', const {});
+  }
 
   @override
   Future<List<SheetAnswer>> readSheet(
@@ -312,8 +342,13 @@ class HttpVivaApi implements VivaApi {
     String sessionId,
     String text, {
     required bool pasted,
+    Away? away,
   }) async => TurnResponse.fromJson(
-    await _post('/sessions/$sessionId/turn', {'text': text, 'pasted': pasted}),
+    await _post('/sessions/$sessionId/turn', {
+      'text': text,
+      'pasted': pasted,
+      'away': ?away?.toJson(),
+    }),
   );
 
   @override
@@ -403,10 +438,11 @@ class MockVivaApi implements VivaApi {
 
   @override
   Future<Transcription> transcribe(
-    String questionId,
+    String? questionId,
     Uint8List image,
-    String mimeType,
-  ) async {
+    String mimeType, {
+    String? questionText,
+  }) async {
     if (image.isEmpty) {
       throw const ApiException(
         'Please upload a JPEG or PNG photo under 5 MB.',
@@ -420,7 +456,10 @@ class MockVivaApi implements VivaApi {
       );
     }
     await _think(1400, 800);
-    return MockGrader.transcribe(questionId);
+    return MockGrader.transcribe(
+      questionId,
+      readQuestion: questionText == null,
+    );
   }
 
   static const _badDocument = ApiException(
@@ -442,12 +481,16 @@ class MockVivaApi implements VivaApi {
 
   @override
   Future<Transcription> transcribeDocument(
-    String questionId,
-    List<UploadPage> pages,
-  ) async {
+    String? questionId,
+    List<UploadPage> pages, {
+    String? questionText,
+  }) async {
     _checkPages(pages);
     await _think(1600, 900);
-    return MockGrader.transcribe(questionId);
+    return MockGrader.transcribe(
+      questionId,
+      readQuestion: questionText == null,
+    );
   }
 
   @override
@@ -568,28 +611,44 @@ class MockVivaApi implements VivaApi {
       throw const ApiException('request body is invalid', status: 400);
     }
     await _think(1200, 900);
-    final grade = MockGrader.grade(
+    final graded = MockGrader.grade(
       rubric,
       req.answerText,
       pasted: req.pasted,
       transcription: req.transcription,
     );
+    final grade = Grade(
+      score: graded.score,
+      runs: graded.runs,
+      points: graded.points,
+      review: withIntegrity(
+        graded.review,
+        aiTrap: hasTrapPhrase(req.answerText),
+        away: req.away,
+      ),
+    );
     final id = 's_${_rand.nextInt(0xFFFF).toRadixString(16).padLeft(4, '0')}';
     _sessions[id] = _MockSession(req, rubric, grade)
       ..pasteFlags = req.pasted ? 1 : 0;
+    final probe = MockGrader.probe(rubric, grade);
     return CreateSessionResponse(
       sessionId: id,
       grade: grade,
-      question: MockGrader.probe(rubric, grade),
+      question: probe,
       questionType: 'probe',
+      timeLimitS: followUpLimit('probe', probe, marks: req.question.marks),
     );
   }
+
+  @override
+  Future<void> startFollowUps(String sessionId) async {}
 
   @override
   Future<TurnResponse> submitTurn(
     String sessionId,
     String text, {
     required bool pasted,
+    Away? away,
   }) async {
     final s = _sessions[sessionId];
     if (s == null) throw const ApiException('session not found', status: 404);
@@ -616,12 +675,22 @@ class MockVivaApi implements VivaApi {
             questionType: 'what_if',
             round: round,
             done: false,
+            timeLimitS: followUpLimit(
+              'what_if',
+              s.rubric.whatIf,
+              marks: s.req.question.marks,
+            ),
           )
         : TurnResponse(
             question: MockGrader.trapQuestion(s.rubric),
             questionType: 'trap',
             round: round,
             done: false,
+            timeLimitS: followUpLimit(
+              'trap',
+              MockGrader.trapQuestion(s.rubric),
+              marks: s.req.question.marks,
+            ),
           );
   }
 

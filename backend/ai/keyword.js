@@ -58,6 +58,10 @@ export function bloomOf(replies, trapCaught) {
 }
 
 /** What a student might plausibly write by hand, with one unreadable word. */
+/** The question a mock photo shows when the student didn't type one. */
+export const HANDWRITTEN_QUESTION =
+  'Explain how binary search finds a value in a list, and why the list must be sorted.';
+
 export const HANDWRITTEN = {
   binary_search:
     'Binary search needs the list to be sorted first. It checks the middle element and compares it with the [?] we want. If the target is smaller it throws away the right half, if bigger the left half. It repeats until it finds it or the list is empty, then it says not found. This is why it takes log n steps.',

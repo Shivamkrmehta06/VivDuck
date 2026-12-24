@@ -11,6 +11,31 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
+  test('a follow-up keeps its time limit and when it was asked', () {
+    final asked = DateTime.utc(2026, 10, 10, 9, 30);
+    final m = VivaMessage.fromJson(
+      VivaMessage.duck('Why?', 'probe', limitS: 75, askedAt: asked).toJson(),
+    );
+    expect([m.limitS, m.askedAt], [75, asked]);
+    expect(const VivaMessage.duck('Hi', 'opening').toJson().keys, [
+      'duck',
+      'text',
+      'type',
+    ]);
+  });
+
+  test('opening the follow-ups starts the clock once', () async {
+    final api = FakeApi();
+    final c = SessionController(api: api);
+    await c.start(_req);
+    await c.startFollowUps();
+    await c.startFollowUps();
+    expect(api.starts, 1);
+    expect(c.started, isTrue);
+    final r = await SessionController.restore(api: api);
+    expect(r!.started, isTrue, reason: 'reopening keeps the clock');
+  });
+
   test('start grades the answer, then three follow-ups finish it', () async {
     final c = SessionController(api: FakeApi());
     await c.start(_req);

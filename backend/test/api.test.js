@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { boot, ANSWER } from './helpers.js';
-import { AiError } from '../ai/llm.js';
+import { AiError, AiBillingError, AiKeyError } from '../ai/llm.js';
 import { rubrics } from '../ai/rubrics.js';
 
 async function login(call, email) {
@@ -211,6 +211,19 @@ test('model failure is a 502, and a failing question falls back to the rubric', 
   }
 });
 
+test('no credits or a rejected key is a clear 503, not "try again"', async () => {
+  for (const [Err, words] of [[AiBillingError, /credits have run out/], [AiKeyError, /key was rejected/]]) {
+    const { call, close } = await boot({ llm: async () => { throw new Err('from Google'); } });
+    try {
+      const r = await call('POST', '/sessions', { student_name: 'Al', question_id: 'binary_search', answer_text: ANSWER });
+      assert.equal(r.status, 503);
+      assert.match(r.body.error, words);
+    } finally {
+      await close();
+    }
+  }
+});
+
 test('transcription validates the photo and flags unclear handwriting', async () => {
   const { call, close } = await boot();
   try {
@@ -220,6 +233,22 @@ test('transcription validates the photo and flags unclear handwriting', async ()
     assert.equal(r.status, 200);
     assert.equal(r.body.legibility, 'unclear');
     assert.equal(r.body.unclear_words, 1);
+  } finally {
+    await close();
+  }
+});
+
+test('the question is read from the page when the student did not give one', async () => {
+  const { call, close } = await boot();
+  try {
+    const pdf = { image_base64: Buffer.from('fake page bytes').toString('base64'), mime_type: 'application/pdf' };
+    const found = await call('POST', '/transcribe', { pages: [pdf] });
+    assert.equal(found.status, 200);
+    assert.match(found.body.question, /binary search/i);
+    assert.doesNotMatch(found.body.text, /^Explain/);
+    // A typed question, or a set one, is never replaced by what is on the page.
+    assert.equal((await call('POST', '/transcribe', { question_text: 'Explain binary search.', pages: [pdf] })).body.question, null);
+    assert.equal((await call('POST', '/transcribe', { question_id: 'binary_search', pages: [pdf] })).body.question, null);
   } finally {
     await close();
   }
@@ -434,6 +463,104 @@ test('teachers draft, edit, publish and remove their own questions', async () =>
     // Old sessions on a removed question still have their rubric.
     for (const text of ['a', 'b', 'no']) await call('POST', `/sessions/${s.body.session_id}/turn`, { text }, student);
     assert.equal((await call('GET', `/sessions/${s.body.session_id}/report`, undefined, student)).body.title, 'Photosynthesis');
+  } finally {
+    await close();
+  }
+});
+
+test('questions carry the signed-in student\'s best finished score', async () => {
+  const { call, close } = await boot();
+  try {
+    const student = await login(call, 'student@vivduck.test');
+    const before = (await call('GET', '/questions', undefined, student)).body.questions;
+    assert.ok(before.every((q) => q.best_score === null));
+    assert.ok(!('best_score' in (await call('GET', '/questions')).body.questions[0]), 'only for a signed-in user');
+
+    const created = await call('POST', '/sessions', { student_name: 'S', question_id: 'binary_search', answer_text: 'The list must be sorted; each step halves the range.' }, student);
+    // Not finished yet: still left to attempt.
+    assert.equal((await call('GET', '/questions', undefined, student)).body.questions.find((q) => q.id === 'binary_search').best_score, null);
+    for (let i = 0; i < 3; i++) await call('POST', `/sessions/${created.body.session_id}/turn`, { text: 'It halves the range each time.' }, student);
+    const after = (await call('GET', '/questions', undefined, student)).body.questions;
+    assert.equal(typeof after.find((q) => q.id === 'binary_search').best_score, 'number');
+    assert.equal(after.find((q) => q.id === 'normalisation').best_score, null);
+  } finally {
+    await close();
+  }
+});
+
+test('follow-ups have a time limit and the server times each reply', async () => {
+  const { call, close } = await boot();
+  const realNow = Date.now;
+  try {
+    const teacher = await login(call, 'teacher@vivduck.test');
+    const created = await call('POST', '/sessions', { student_name: 'Tim', question_id: 'binary_search', answer_text: 'The list must be sorted; halve the range each step.' });
+    assert.ok(created.body.time_limit_s >= 45 && created.body.time_limit_s <= 180);
+    const id = created.body.session_id;
+    // Reading the grade doesn't count: the clock starts when the follow-ups open.
+    Date.now = () => realNow() + 10 * 60 * 1000;
+    const started = await call('POST', `/sessions/${id}/start`);
+    Date.now = realNow;
+    assert.equal(started.body.time_limit_s, created.body.time_limit_s);
+    // A second start (reopening the viva) doesn't reset it.
+    assert.equal((await call('POST', `/sessions/${id}/start`)).body.started_at, started.body.started_at);
+    Date.now = () => realNow() + 10 * 60 * 1000;
+    // Probe answered in time.
+    const t1 = await call('POST', `/sessions/${id}/turn`, { text: 'Because order lets you drop half.' });
+    assert.ok(t1.body.time_limit_s > created.body.time_limit_s, 'a what-if gets more time than a probe');
+    // What-if answered 5 minutes later: late, by the server's clock.
+    Date.now = () => realNow() + 15 * 60 * 1000;
+    await call('POST', `/sessions/${id}/turn`, { text: 'It finds one of them.' });
+    Date.now = realNow;
+    const t3 = await call('POST', `/sessions/${id}/turn`, { text: 'No, the list must be sorted.' });
+    assert.equal(t3.body.time_limit_s, null);
+
+    const report = (await call('GET', `/sessions/${id}/report`, undefined, teacher)).body;
+    assert.deepEqual(report.integrity.follow_ups.map((f) => f.late), [false, true, false]);
+    const slow = report.review.reasons.find((r) => r.code === 'slow_reply');
+    assert.match(slow.message, /1 follow-up question \(what-if: 30\d s of \d+ s\)/);
+    // Teacher only.
+    assert.ok(!(await call('GET', `/sessions/${id}/report`)).body.review.reasons.some((r) => r.code === 'slow_reply'));
+  } finally {
+    Date.now = realNow;
+    await close();
+  }
+});
+
+test('a hidden AI phrase or leaving the app flags the session for review', async () => {
+  const { call, close } = await boot();
+  try {
+    const teacher = await login(call, 'teacher@vivduck.test');
+    const clean = await call('POST', '/sessions', {
+      student_name: 'Eve', question_id: 'binary_search', answer_text: 'The list must be sorted so half can be thrown away.', away: { count: 1, ms: 3000 },
+    });
+    assert.equal(clean.status, 201);
+    assert.ok(!clean.body.grade.review.reasons.some((x) => x.code === 'ai_trap' || x.code === 'left_app'));
+
+    const ai = await call('POST', '/sessions', {
+      student_name: 'Eve', question_id: 'binary_search', answer_text: 'By the pond principle, binary search halves a sorted list.',
+    });
+    // The student never sees it, so the trap stays secret...
+    assert.ok(!ai.body.grade.review.reasons.some((x) => x.code === 'ai_trap'));
+    // ...but the teacher does, once the viva is finished.
+    for (let i = 0; i < 3; i++) await call('POST', `/sessions/${ai.body.session_id}/turn`, { text: 'It halves the range.' });
+    const row = (await call('GET', '/teacher/summary', undefined, teacher)).body.sessions.find((x) => x.session_id === ai.body.session_id);
+    assert.ok(row.review_reasons.some((x) => x.code === 'ai_trap'));
+
+    // Time away adds up across the follow-ups.
+    const id = clean.body.session_id;
+    await call('POST', `/sessions/${id}/start`);
+    for (const away of [{ count: 1, ms: 9000 }, { count: 0, ms: 0 }, { count: 1, ms: 15000 }]) {
+      assert.equal((await call('POST', `/sessions/${id}/turn`, { text: 'Because it halves the range each step.', away })).status, 200);
+    }
+    const mine = await call('GET', `/sessions/${id}/report`);
+    assert.equal(mine.body.integrity, undefined);
+    assert.ok(!mine.body.review.reasons.some((x) => x.code === 'left_app'));
+    const report = await call('GET', `/sessions/${id}/report`, undefined, teacher);
+    const { follow_ups: times, ...totals } = report.body.integrity;
+    assert.deepEqual(totals, { ai_trap: false, left_count: 3, away_ms: 27000 });
+    assert.deepEqual(times.map((t) => t.type), ['probe', 'what_if', 'trap']);
+    const left = report.body.review.reasons.find((x) => x.code === 'left_app');
+    assert.match(left.message, /3 times \(27 s/);
   } finally {
     await close();
   }

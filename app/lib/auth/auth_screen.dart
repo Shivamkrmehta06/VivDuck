@@ -616,7 +616,16 @@ class WaveText extends StatefulWidget {
 
   /// Drive the animation from outside (0..1) instead of the built-in timer.
   final double? progress;
-  const WaveText(this.text, {super.key, this.style, this.progress});
+
+  /// Optional colour for the letter at an index (null keeps the style's).
+  final Color? Function(int index)? colorOf;
+  const WaveText(
+    this.text, {
+    super.key,
+    this.style,
+    this.progress,
+    this.colorOf,
+  });
 
   @override
   State<WaveText> createState() => _WaveTextState();
@@ -666,7 +675,9 @@ class _WaveTextState extends State<WaveText>
           child: Text(
             chars[i],
             style: widget.style?.copyWith(
-              color: chars[i] == '.' || chars[i] == '!' ? VD.orange : null,
+              color: chars[i] == '.' || chars[i] == '!'
+                  ? VD.orange
+                  : widget.colorOf?.call(i),
             ),
           ),
         ),

@@ -7,9 +7,9 @@ import express from 'express';
 import cors from 'cors';
 import { z } from 'zod';
 
-import { createEngine, AiError, AiNotConfigured } from '../ai/index.js';
+import { createEngine, AiError, AiBillingError, AiKeyError, AiNotConfigured } from '../ai/index.js';
 import { rubrics as defaultRubrics, questionOf, rubricFromDraft } from '../ai/rubrics.js';
-import { agreement, marksOf, verifyPoints } from '../ai/scoring.js';
+import { agreement, marksOf, verifyPoints, hasTrapPhrase, withIntegrity, studentReview, followUpLimit, FOLLOW_UP_GRACE_S } from '../ai/scoring.js';
 import { Store } from './store.js';
 import {
   attachUser,
@@ -61,6 +61,11 @@ const CustomQuestion = z.object({
   prompt: z.string().trim().min(10).max(3000),
   subject: z.string().trim().max(60).nullish(),
 });
+/** Times the student left the app while answering (each 2 s or more), and for how long in all. */
+const Away = z.object({
+  count: z.number().int().min(0).max(10000),
+  ms: z.number().int().min(0).max(86400000),
+});
 const CreateSession = z.object({
   student_name: z.string().trim().min(1).max(100),
   question_id: z.string().nullish(),
@@ -69,6 +74,7 @@ const CreateSession = z.object({
   source: z.enum(['typed', 'photo', 'document']).default('typed'),
   pasted: z.boolean().default(false),
   transcription: TranscriptionInfo.nullish(),
+  away: Away.nullish(),
 });
 const DraftRequest = z.object({
   prompt: z.string().trim().min(10).max(3000),
@@ -96,7 +102,7 @@ const QuestionDraft = z.object({
   trap: z.object({ false_claim: z.string().trim().min(5).max(400), truth: z.string().trim().min(5).max(500) }),
   what_if: z.string().trim().min(5).max(400),
 });
-const Turn = z.object({ text: z.string().trim().min(1).max(6000), pasted: z.boolean().default(false) });
+const Turn = z.object({ text: z.string().trim().min(1).max(6000), pasted: z.boolean().default(false), away: Away.nullish() });
 const Register = z.object({
   name: z.string().trim().min(1).max(100),
   email: z.string().trim().email(),
@@ -118,6 +124,8 @@ const Upload = z.object({
 /** One photo (image_base64 + mime_type), or several pages / a PDF (pages). */
 const Transcribe = z.object({
   question_id: z.string().nullish(),
+  /** The student's own question, if typed; without either, it is read from the page. */
+  question_text: z.string().trim().max(3000).nullish(),
   image_base64: z.string().min(1).nullish(),
   mime_type: z.enum(['image/jpeg', 'image/png']).nullish(),
   pages: z.array(Upload).min(1).max(MAX_PAGES).nullish(),
@@ -224,15 +232,27 @@ export function createApp({
   /** A preset rubric, or one a teacher or student wrote (kept after deletion for old sessions). */
   const rubricOf = (id) => (id ? (rubrics.get(id) ?? store.question(id)?.rubric ?? null) : null);
 
-  /** Questions students can pick: published teacher questions (newest first), then the presets. */
-  function questionList() {
+  /**
+   * Questions students can pick, newest teacher questions first. For a signed-in
+   * user each one carries best_score: their best finished result on it, or null
+   * when they haven't finished it yet.
+   */
+  function questionList(user = null) {
     const teacher = store
       .questions()
       .filter((q) => q.origin === 'teacher' && !q.archived)
       .sort((a, b) => b.created_at.localeCompare(a.created_at))
       .map((q) => ({ ...questionOf(q.rubric), origin: 'teacher', author: q.author_name ?? null }));
     const samples = [...rubrics.values()].map((r) => ({ ...questionOf(r), origin: 'sample', author: null }));
-    return [...teacher, ...samples];
+    const best = new Map();
+    if (user) {
+      for (const s of store.sessions()) {
+        if (s.user_id !== user.id || !s.done || s.sample) continue;
+        const sc = s.report?.score_after ?? s.grade.score;
+        best.set(s.question_id, Math.max(best.get(s.question_id) ?? 0, sc));
+      }
+    }
+    return [...teacher, ...samples].map((q) => (user ? { ...q, best_score: best.get(q.id) ?? null } : q));
   }
 
   // In-flight work that must not run twice for one session.
@@ -279,6 +299,7 @@ export function createApp({
       gaps: s.report.gaps,
       review_next: s.report.review_next,
       paste_flags: s.paste_flags,
+      integrity: { follow_ups: [], ...(s.integrity ?? { ai_trap: false, left_count: 0, away_ms: 0 }) },
     };
   }
 
@@ -322,8 +343,8 @@ export function createApp({
     res.json({ ok: true, ai: engine.mode, model: engine.model });
   });
 
-  app.get('/questions', (_req, res) => {
-    res.json({ questions: questionList() });
+  app.get('/questions', (req, res) => {
+    res.json({ questions: questionList(req.user) });
   });
 
   app.post('/questions/draft', requireTeacher, aiLimit, async (req, res) => {
@@ -453,7 +474,7 @@ export function createApp({
     const pages = b?.pages ?? (b?.image_base64 && b.mime_type ? [{ image_base64: b.image_base64, mime_type: b.mime_type }] : null);
     const files = pages && filesOf(pages);
     if (!files) return res.status(400).json({ error: b?.pages || req.body?.pages ? ERR.document : ERR.photo });
-    const result = await engine.transcribe(rubricOf(b.question_id), files);
+    const result = await engine.transcribe(rubricOf(b.question_id), files, { questionText: b.question_text });
     if (!result) return res.status(422).json({ error: ERR.noWriting });
     res.json(result);
   });
@@ -485,6 +506,8 @@ export function createApp({
       transcription: b.source === 'typed' ? null : b.transcription,
       aiRubric: !!b.custom_question,
     });
+    const integrity = { ai_trap: hasTrapPhrase(b.answer_text), left_count: b.away?.count ?? 0, away_ms: b.away?.ms ?? 0, follow_ups: [] };
+    grade.review = withIntegrity(grade.review, integrity);
     const question = await engine.probeQuestion(rubric, b.answer_text, grade);
     const s = store.putSession({
       id: newId('s'),
@@ -496,9 +519,13 @@ export function createApp({
       pasted: b.pasted,
       transcription: b.transcription ?? null,
       grade,
-      questions: [{ type: 'probe', text: question }],
+      // asked_at is the server's clock, so a reply's time can't be faked. The
+      // probe's clock starts when the student opens the follow-ups (/start),
+      // not while they read their grade.
+      questions: [{ type: 'probe', text: question, asked_at: null, limit_s: followUpLimit('probe', question, rubric.marks) }],
       replies: [],
       paste_flags: b.pasted ? 1 : 0,
+      integrity,
       done: false,
       created_at: new Date().toISOString(),
       finished_at: null,
@@ -506,7 +533,29 @@ export function createApp({
       teacher_score: null,
       teacher_note: null,
     });
-    res.status(201).json({ session_id: s.id, grade, question, question_type: 'probe', round: 0, question_info: questionOf(rubric) });
+    // Integrity reasons are for the teacher only (studentReview).
+    res.status(201).json({
+      session_id: s.id,
+      grade: { ...grade, review: studentReview(grade.review) },
+      question,
+      question_type: 'probe',
+      time_limit_s: s.questions[0].limit_s,
+      round: 0,
+      question_info: questionOf(rubric),
+    });
+  });
+
+  // The student opened the follow-ups: the first question's clock starts now.
+  // Only the first call counts, so reopening a viva can't reset the clock.
+  app.post('/sessions/:id/start', (req, res) => {
+    const s = store.session(req.params.id);
+    if (!s || s.sample) return res.status(404).json({ error: ERR.notFound });
+    const first = s.questions[0];
+    if (first && !first.asked_at && s.replies.length === 0) {
+      first.asked_at = new Date(Date.now()).toISOString();
+      store.putSession(s);
+    }
+    res.json({ time_limit_s: first?.limit_s ?? null, started_at: first?.asked_at ?? null });
   });
 
   app.post('/sessions/:id/turn', aiLimit, async (req, res) => {
@@ -519,7 +568,12 @@ export function createApp({
     busy.add(s.id);
     try {
       const rubric = rubricOf(s.question_id);
-      const replies = [...s.replies, { text: b.text, pasted: b.pasted }];
+      // How long the student took on the question being answered.
+      const asked = s.questions[s.replies.length];
+      const seconds = asked?.asked_at ? Math.round((Date.now() - Date.parse(asked.asked_at)) / 1000) : null;
+      const timing =
+        seconds == null || !asked.limit_s ? {} : { seconds, limit_s: asked.limit_s, late: seconds > asked.limit_s + FOLLOW_UP_GRACE_S };
+      const replies = [...s.replies, { text: b.text, pasted: b.pasted, ...timing }];
       const round = replies.length;
       let next = null;
       if (round === 1) next = { type: 'what_if', text: await engine.whatIfQuestion(rubric, [s.answer_text, b.text]) };
@@ -530,14 +584,31 @@ export function createApp({
       }
       s.replies = replies;
       if (b.pasted) s.paste_flags += 1;
-      if (next) s.questions.push(next);
+      const was = s.integrity ?? { ai_trap: false, left_count: 0, away_ms: 0 };
+      s.integrity = {
+        ai_trap: was.ai_trap || hasTrapPhrase(b.text),
+        left_count: was.left_count + (b.away?.count ?? 0),
+        away_ms: was.away_ms + (b.away?.ms ?? 0),
+        follow_ups: [
+          ...(was.follow_ups ?? []),
+          ...(timing.limit_s ? [{ type: asked.type, seconds: timing.seconds, limit_s: timing.limit_s, late: timing.late }] : []),
+        ],
+      };
+      s.grade.review = withIntegrity(s.grade.review, s.integrity);
+      if (next) s.questions.push({ ...next, asked_at: new Date(Date.now()).toISOString(), limit_s: followUpLimit(next.type, next.text, rubric.marks) });
       if (round >= FOLLOW_UPS) {
         s.done = true;
         s.finished_at = new Date().toISOString();
       }
       store.putSession(s);
       if (s.done) finalise(s).catch(() => {}); // report is ready by the time the app asks
-      res.json({ question: next?.text ?? null, question_type: next?.type ?? null, round, done: s.done });
+      res.json({
+        question: next?.text ?? null,
+        question_type: next?.type ?? null,
+        time_limit_s: next ? s.questions[s.questions.length - 1].limit_s : null,
+        round,
+        done: s.done,
+      });
     } finally {
       busy.delete(s.id);
     }
@@ -548,7 +619,10 @@ export function createApp({
     if (!s || s.sample) return res.status(404).json({ error: ERR.notFound });
     if (!s.done) return res.status(409).json({ error: ERR.inProgress });
     await finalise(s);
-    res.json(reportOf(s));
+    const report = reportOf(s);
+    if (req.user?.role === 'teacher') return res.json(report);
+    const { integrity: _hidden, ...forStudent } = report;
+    res.json({ ...forStudent, review: studentReview(report.review) });
   });
 
   // ── Teacher ────────────────────────────────────────────────────────────────
@@ -694,6 +768,12 @@ export function createApp({
 
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, _next) => {
+    if (err instanceof AiBillingError) {
+      return res.status(503).json({ error: "Grading is paused: the AI service's credits have run out. Ask the admin to top up the Gemini project." });
+    }
+    if (err instanceof AiKeyError) {
+      return res.status(503).json({ error: 'Grading is unavailable: the AI key was rejected. Ask the admin to check the Gemini API key.' });
+    }
     if (err instanceof AiError) return res.status(502).json({ error: ERR.duck });
     if (err instanceof AiNotConfigured) {
       return res.status(503).json({ error: 'Grading is not set up on this server yet. Ask the admin to add a Gemini API key.' });

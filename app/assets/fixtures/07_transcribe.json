@@ -2,7 +2,7 @@
   "title": "Transcribe a Handwritten Answer",
   "method": "POST",
   "path": "/transcribe",
-  "notes": "One answer to one question: one photo (image_base64 + mime_type), or a document as pages (see request_document): up to 10 JPEG or PNG pages (5 MB each) or a PDF (10 MB), under 15 MB in all, read in order as one answer. The AI model transcribes it word for word and does not correct the student's content. Words it cannot read are written as [?]. legibility is unclear when confidence is below 0.8 or any [?] is present. The student confirms or corrects the text before it is graded, with source photo or document.",
+  "notes": "One answer to one question: one photo (image_base64 + mime_type), or a document as pages (see request_document): up to 10 JPEG or PNG pages (5 MB each) or a PDF (10 MB), under 15 MB in all, read in order as one answer. The AI model transcribes it word for word and does not correct the student's content. Words it cannot read are written as [?]. legibility is unclear when confidence is below 0.8 or any [?] is present. The student confirms or corrects the text before it is graded, with source photo or document. For the student's own question, send question_text instead of question_id; when neither is sent, the question is read from the pages and returned as question (null when none is found or it is too short to grade). The question is never part of text.",
   "request": {
     "question_id": "binary_search",
     "image_base64": "<base64 JPEG or PNG, at most 5 MB>",
@@ -19,7 +19,8 @@
     "text": "Binary search needs a sorted list. It checks the middle element and compares it to the [?]. Then it throws away half of the list and repeats.",
     "legibility": "unclear",
     "confidence": 0.74,
-    "unclear_words": 1
+    "unclear_words": 1,
+    "question": null
   },
   "errors": [
     { "status": 400, "meaning": "No image, unsupported type, or larger than 5 MB", "body": { "error": "Please upload a JPEG or PNG photo under 5 MB." } },

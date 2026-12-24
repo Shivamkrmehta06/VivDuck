@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../core/integrity.dart';
 import '../core/ambient.dart';
 import '../core/duck.dart';
 import '../core/effects.dart';
@@ -73,6 +75,9 @@ class _VivaScreenState extends State<VivaScreen> {
   int _lastLength = 0;
   int _seenMessages = 0;
 
+  /// Time away from the app while a follow-up is waiting for the reply.
+  final _away = AwayTracker();
+
   List<VivaMessage> get _messages => _c.messages;
   CreateSessionRequest get _request => _c.request!;
 
@@ -82,12 +87,21 @@ class _VivaScreenState extends State<VivaScreen> {
     _seenMessages = _c.messages.length;
     _c.addListener(_onChange);
     _input.addListener(_detectPaste);
+    _away
+      ..attach()
+      ..active = _waitingForStudent;
+    // The first follow-up's clock starts now, not while the grade was read.
+    _c.startFollowUps();
     _scrollToEnd();
   }
+
+  bool get _waitingForStudent =>
+      !_c.loading && !_c.finished && !_c.expired && !_c.awaitingReply;
 
   @override
   void dispose() {
     _c.removeListener(_onChange);
+    _away.dispose();
     _c.dispose();
     _input.dispose();
     _scroll.dispose();
@@ -98,6 +112,8 @@ class _VivaScreenState extends State<VivaScreen> {
 
   void _onChange() {
     if (!mounted) return;
+    // Leaving while the duck is thinking doesn't count.
+    _away.active = _waitingForStudent;
     setState(() {});
     if (_c.messages.length > _seenMessages &&
         _c.messages.last.fromDuck &&
@@ -137,7 +153,30 @@ class _VivaScreenState extends State<VivaScreen> {
     _input.clear();
     _pasted = false;
     _lastLength = 0;
-    _c.sendAnswer(text, pasted: pasted);
+    _c.sendAnswer(text, pasted: pasted, away: _away.take());
+  }
+
+  /// The reply box, with the countdown for the question being answered.
+  Widget _withTimer(Widget composer) {
+    final last = _messages.isEmpty ? null : _messages.last;
+    final limit = last?.limitS;
+    final asked = last?.askedAt;
+    if (!_waitingForStudent ||
+        last == null ||
+        !last.fromDuck ||
+        limit == null ||
+        asked == null) {
+      return composer;
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _ReplyTimer(key: ValueKey(asked), askedAt: asked, limitS: limit),
+        const SizedBox(height: 8),
+        composer,
+      ],
+    );
   }
 
   void _scrollToEnd() {
@@ -221,19 +260,21 @@ class _VivaScreenState extends State<VivaScreen> {
       onRetry: _c.canRetry ? _c.retry : null,
       footer: _c.finished
           ? _DoneBar(onReport: _openReport)
-          : _Composer(
-              controller: _input,
-              focus: _focus,
-              pasted: _pasted,
-              enabled: !_c.loading && !_c.awaitingReply && !_c.expired,
-              hint: _c.loading
-                  ? 'The duck is thinking…'
-                  : _c.expired
-                  ? 'Start a new viva from the start screen.'
-                  : _c.awaitingReply
-                  ? 'Use Try again to resend your answer.'
-                  : 'Explain in your own words…',
-              onSend: _send,
+          : _withTimer(
+              _Composer(
+                controller: _input,
+                focus: _focus,
+                pasted: _pasted,
+                enabled: !_c.loading && !_c.awaitingReply && !_c.expired,
+                hint: _c.loading
+                    ? 'The duck is thinking…'
+                    : _c.expired
+                    ? 'Start a new viva from the start screen.'
+                    : _c.awaitingReply
+                    ? 'Use Try again to resend your answer.'
+                    : 'Explain in your own words…',
+                onSend: _send,
+              ),
             ),
     );
 
@@ -934,6 +975,94 @@ class _DoneBar extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Time left for the current follow-up. The limit depends on the question
+/// (02_turn.json). Going over is allowed: the teacher only sees the time.
+class _ReplyTimer extends StatefulWidget {
+  final DateTime askedAt;
+  final int limitS;
+  const _ReplyTimer({super.key, required this.askedAt, required this.limitS});
+
+  @override
+  State<_ReplyTimer> createState() => _ReplyTimerState();
+}
+
+class _ReplyTimerState extends State<_ReplyTimer> {
+  late final Timer _tick = Timer.periodic(
+    const Duration(seconds: 1),
+    (_) => setState(() {}),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _tick;
+  }
+
+  @override
+  void dispose() {
+    _tick.cancel();
+    super.dispose();
+  }
+
+  static String _clock(int s) =>
+      '${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}';
+
+  @override
+  Widget build(BuildContext context) {
+    final used = DateTime.now().difference(widget.askedAt).inSeconds;
+    final left = widget.limitS - used;
+    final over = left < 0;
+    final color = over
+        ? VD.missing
+        : left <= 15
+        ? VD.partial
+        : context.inkSoft;
+    return Semantics(
+      liveRegion: left == 15 || left == 0,
+      label: over
+          ? 'Over the time limit by ${-left} seconds. You can still answer.'
+          : '$left seconds left to answer',
+      child: ExcludeSemantics(
+        child: Row(
+          children: [
+            SizedBox.square(
+              dimension: 22,
+              child: CircularProgressIndicator(
+                value: over ? 1 : left / widget.limitS,
+                strokeWidth: 3,
+                backgroundColor: context.line,
+                color: over
+                    ? VD.missing
+                    : (left <= 15 ? VD.partial : VD.yellow),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Text(
+              over ? 'Over by ${_clock(-left)}' : '${_clock(left)} left',
+              style: TextStyle(
+                color: color,
+                fontWeight: FontWeight.w700,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                over
+                    ? 'You can still answer. Your teacher will see the time.'
+                    : 'Time depends on the question.',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: context.inkSoft, fontSize: 12.5),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

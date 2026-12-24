@@ -218,9 +218,7 @@ class HttpAuthBackend implements AuthBackend {
           .then(http.Response.fromStream)
           .timeout(const Duration(seconds: 30));
     } catch (_) {
-      throw const ApiException(
-        "Can't reach the pond. Check your connection and try again.",
-      );
+      throw ApiException(unreachableMessage('pond'));
     }
     Map<String, dynamic>? json;
     try {

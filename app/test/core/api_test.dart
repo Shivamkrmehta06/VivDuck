@@ -54,6 +54,7 @@ void main() {
         studentName: 'Alice Nguyen',
         question: rubric.question,
         answerText: 'x',
+        away: (count: 0, ms: 0),
       ).toJson();
       expect(
         req.keys,
@@ -108,10 +109,31 @@ void main() {
       expect(computed.within10Pct, s.agreement.within10Pct);
     });
 
+    test('follow-up time limits (01, 02)', () {
+      expect(
+        CreateSessionResponse.fromJson(
+          _contract('01_create_session')['response'],
+        ).timeLimitS,
+        75,
+      );
+      expect(
+        TurnResponse.fromJson(_contract('02_turn')['response']).timeLimitS,
+        105,
+      );
+    });
+
     test('transcription', () {
       final t = Transcription.fromJson(_contract('07_transcribe')['response']);
       expect(t.unclear, isTrue);
       expect(t.text, contains('[?]'));
+      expect(t.question, isNull);
+      expect(
+        Transcription.fromJson({
+          'text': 'x',
+          'question': 'Explain osmosis.',
+        }).question,
+        'Explain osmosis.',
+      );
     });
 
     test('answer sheets (10)', () {
@@ -217,6 +239,22 @@ void main() {
         'image/jpeg',
       );
       expect(photo.unclear, isTrue);
+      expect(photo.question, isNull);
+
+      // The student's own question, left blank: it is read from the page.
+      final own = await api.transcribe(
+        null,
+        Uint8List.fromList([1, 2, 3]),
+        'image/jpeg',
+      );
+      expect(own.question, contains('binary search'));
+      final typed = await api.transcribe(
+        null,
+        Uint8List.fromList([1, 2, 3]),
+        'image/jpeg',
+        questionText: 'Explain binary search.',
+      );
+      expect(typed.question, isNull);
 
       final created = await api.createSession(
         CreateSessionRequest(

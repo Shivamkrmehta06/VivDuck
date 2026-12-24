@@ -124,6 +124,8 @@ class _SplashScreenState extends State<SplashScreen>
                                 fontSize: math.min(size.width * 0.14, 84),
                                 color: context.ink,
                               ),
+                          // "Viv" in ink, "Duck" in duck yellow.
+                          colorOf: (i) => i >= 3 ? VD.yellow : null,
                         ),
                         const SizedBox(height: 8),
                         Transform.translate(
@@ -131,7 +133,11 @@ class _SplashScreenState extends State<SplashScreen>
                           child: Text(
                             'Explain it to the duck.',
                             style: Theme.of(context).textTheme.titleLarge
-                                ?.copyWith(color: context.inkSoft),
+                                ?.copyWith(
+                                  color: context.ink.withValues(alpha: 0.85),
+                                  fontWeight: FontWeight.w500,
+                                  letterSpacing: 0.2,
+                                ),
                           ),
                         ),
                       ],

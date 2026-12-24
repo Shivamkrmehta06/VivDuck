@@ -2,7 +2,7 @@
   "title": "Get Report",
   "method": "GET",
   "path": "/sessions/{session_id}/report",
-  "notes": "score_before is the rubric grade of the written answer (the mean of grading_runs). score_after re-grades the same rubric using the answer plus the three follow-up answers; points can only go up. Quotes may come from the answer or a follow-up answer. Returns 409 until the third follow-up is answered.",
+  "notes": "score_before is the rubric grade of the written answer (the mean of grading_runs). score_after re-grades the same rubric using the answer plus the three follow-up answers; points can only go up. Quotes may come from the answer or a follow-up answer. Returns 409 until the third follow-up is answered. integrity (teachers only) is whether a hidden AI phrase was found, the total time away from the app, and each follow-up's time against its limit; a student asking for their own report gets no integrity field and no ai_trap or left_app review reasons.",
   "response": {
     "session_id": "s_k3f9",
     "question_id": "binary_search",
@@ -87,7 +87,8 @@
       "How low and high are updated after each comparison.",
       "Linear search versus binary search on large lists."
     ],
-    "paste_flags": 0
+    "paste_flags": 0,
+    "integrity": { "ai_trap": false, "left_count": 0, "away_ms": 0, "follow_ups": [{ "type": "probe", "seconds": 41, "limit_s": 75, "late": false }] }
   },
   "errors": [
     {

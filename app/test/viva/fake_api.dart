@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:vivduck/core/api.dart';
+import 'package:vivduck/core/integrity.dart';
 import 'package:vivduck/core/models.dart';
 
 const testQuestion = Question(
@@ -68,10 +69,11 @@ class FakeApi implements VivaApi {
 
   @override
   Future<Transcription> transcribe(
-    String questionId,
+    String? questionId,
     Uint8List image,
-    String mimeType,
-  ) async => const Transcription(
+    String mimeType, {
+    String? questionText,
+  }) async => const Transcription(
     text: 'Binary search needs a [?] list.',
     legibility: 'unclear',
     confidence: 0.7,
@@ -91,11 +93,17 @@ class FakeApi implements VivaApi {
     );
   }
 
+  int starts = 0;
+
+  @override
+  Future<void> startFollowUps(String sessionId) async => starts++;
+
   @override
   Future<TurnResponse> submitTurn(
     String sessionId,
     String text, {
     required bool pasted,
+    Away? away,
   }) async {
     sent.add(text);
     pastedFlags.add(pasted);
@@ -145,9 +153,10 @@ class FakeApi implements VivaApi {
 
   @override
   Future<Transcription> transcribeDocument(
-    String questionId,
-    List<UploadPage> pages,
-  ) => throw UnimplementedError();
+    String? questionId,
+    List<UploadPage> pages, {
+    String? questionText,
+  }) => throw UnimplementedError();
 
   @override
   Future<List<SheetAnswer>> readSheet(
