@@ -215,8 +215,8 @@ class _AnswerFormState extends State<AnswerForm> {
     try {
       file = await ImagePicker().pickImage(
         source: source,
-        maxWidth: 2200,
-        imageQuality: 85,
+        maxWidth: photoMaxWidth,
+        imageQuality: photoQuality,
       );
     } catch (_) {
       setState(() => _error = "Couldn't open the camera or your photos.");
@@ -728,9 +728,14 @@ class _QuestionPicker extends StatelessWidget {
                 style: context.text.titleSmall,
               ),
             ),
-            Text(
-              s.left == 0 ? 'All done' : '${s.left} of ${s.total} left',
-              style: TextStyle(color: context.inkSoft, fontSize: 13),
+            Expanded(
+              child: Text(
+                s.left == 0 ? 'All done' : '${s.left} of ${s.total} left',
+                textAlign: TextAlign.end,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: context.inkSoft, fontSize: 13),
+              ),
             ),
           ],
         ),

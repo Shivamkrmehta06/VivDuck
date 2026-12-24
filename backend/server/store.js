@@ -1,15 +1,21 @@
-// A small JSON-file store. Enough for a class: everything lives in memory and
-// is flushed to DATA_DIR/vivduck.json after each change. With no DATA_DIR
-// (tests) nothing touches disk.
+// Where accounts, questions, vivas and answer sheets live. Two stores with the
+// same async methods: Store (memory, flushed to one JSON file) and PgStore
+// (pg_store.js). Records are handed out as copies: a change is only kept when
+// it is put or patched back.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const EMPTY = () => ({ users: [], tokens: {}, sessions: {}, questions: {}, sheets: {} });
+const copy = (v) => (v == null ? null : structuredClone(v));
 
+/** Enough for a class on one server. With no DATA_DIR nothing touches disk. */
 export class Store {
   constructor(dir = null) {
     this.file = dir ? path.join(dir, 'vivduck.json') : null;
+    this.kind = this.file ? 'file' : 'memory';
     this.data = EMPTY();
+    this.locks = new Map();
     this._timer = null;
     if (this.file && fs.existsSync(this.file)) {
       try {
@@ -18,10 +24,6 @@ export class Store {
         console.error(`[store] could not read ${this.file}, starting empty:`, e.message);
       }
     }
-  }
-
-  get isEmpty() {
-    return this.data.users.length === 0 && Object.keys(this.data.sessions).length === 0;
   }
 
   /** Coalesces writes; the file is replaced atomically. */
@@ -41,67 +43,129 @@ export class Store {
     fs.renameSync(tmp, this.file);
   }
 
+  async close() {
+    this.flush();
+  }
+
   // Users & tokens
-  userByEmail(email) {
-    return this.data.users.find((u) => u.email === email.toLowerCase()) ?? null;
+  async userByEmail(email) {
+    return copy(this.data.users.find((u) => u.email === email.toLowerCase()));
   }
-  userByToken(token) {
-    const id = this.data.tokens[token];
-    return id ? (this.data.users.find((u) => u.id === id) ?? null) : null;
+  async userByToken(token) {
+    const id = Object.hasOwn(this.data.tokens, token) ? this.data.tokens[token] : null;
+    return id ? copy(this.data.users.find((u) => u.id === id)) : null;
   }
-  addUser(user) {
-    this.data.users.push(user);
+  /** The new user, or null when the email is already taken. */
+  async addUser(user) {
+    if (this.data.users.some((u) => u.email === user.email)) return null;
+    this.data.users.push(copy(user));
     this.save();
     return user;
   }
-  addToken(token, userId) {
+  /** Changes only [fields] of a user. */
+  async patchUser(id, fields) {
+    const u = this.data.users.find((x) => x.id === id);
+    if (!u) return null;
+    Object.assign(u, copy(fields));
+    this.save();
+    return copy(u);
+  }
+  async addToken(token, userId) {
     this.data.tokens[token] = userId;
     this.save();
   }
   /** Signs a user out everywhere except [keep] (after a password change). */
-  dropTokens(userId, keep = null) {
+  async dropTokens(userId, keep = null) {
     for (const [t, id] of Object.entries(this.data.tokens)) {
       if (id === userId && t !== keep) delete this.data.tokens[t];
     }
     this.save();
   }
 
-  // Questions written by teachers or students (rubric + who/when)
-  question(id) {
-    return this.data.questions[id] ?? null;
+  _get(table, id) {
+    return Object.hasOwn(this.data[table], id) ? this.data[table][id] : null;
   }
-  putQuestion(q) {
-    this.data.questions[q.id] = q;
+  _put(table, record) {
+    this.data[table][record.id] = copy(record);
     this.save();
-    return q;
+    return record;
   }
-  questions() {
-    return Object.values(this.data.questions);
+
+  // Questions written by teachers or students (rubric + who/when)
+  async question(id) {
+    return copy(this._get('questions', id));
+  }
+  async putQuestion(q) {
+    return this._put('questions', q);
+  }
+  async questions() {
+    return copy(Object.values(this.data.questions));
   }
 
   // Sessions
-  session(id) {
-    return this.data.sessions[id] ?? null;
+  async session(id) {
+    return copy(this._get('sessions', id));
   }
-  putSession(s) {
-    this.data.sessions[s.id] = s;
-    this.save();
+  /** Adds a session; one with the same id is left as it is. */
+  async addSession(s) {
+    if (!this._get('sessions', s.id)) this._put('sessions', s);
     return s;
   }
-  sessions() {
-    return Object.values(this.data.sessions);
+  /**
+   * Changes only [fields], so two requests that change different things don't
+   * undo each other. With [ifNull], only when that field is still empty.
+   * Returns the session as it now is.
+   */
+  async patchSession(id, fields, { ifNull = null } = {}) {
+    const s = this._get('sessions', id);
+    if (!s) return null;
+    if (!ifNull || s[ifNull] == null) {
+      Object.assign(s, copy(fields));
+      this.save();
+    }
+    return copy(s);
+  }
+  async sessions() {
+    return copy(Object.values(this.data.sessions));
+  }
+  async sessionsOf(userId) {
+    return copy(Object.values(this.data.sessions).filter((s) => s.user_id === userId));
+  }
+  /**
+   * Claims a session for one request. Returns a key for unlockSession, or null
+   * while another request has it. A lock runs out after [ms], so a request
+   * that died can't block the viva for good.
+   */
+  async lockSession(id, ms) {
+    const now = Date.now();
+    const held = this.locks.get(id);
+    if (held && held.until > now) return null;
+    const key = crypto.randomUUID();
+    this.locks.set(id, { key, until: now + ms });
+    return key;
+  }
+  async unlockSession(id, key) {
+    if (this.locks.get(id)?.key === key) this.locks.delete(id);
   }
 
   // Whole answer sheets a teacher scanned and graded
-  sheet(id) {
-    return this.data.sheets[id] ?? null;
+  async sheet(id) {
+    return copy(this._get('sheets', id));
   }
-  putSheet(s) {
-    this.data.sheets[s.id] = s;
-    this.save();
-    return s;
+  async putSheet(s) {
+    return this._put('sheets', s);
   }
-  sheets() {
-    return Object.values(this.data.sheets);
+  async sheets() {
+    return copy(Object.values(this.data.sheets));
   }
+}
+
+export const databaseUrl = () => process.env.DATABASE_URL || process.env.POSTGRES_URL || null;
+
+/** Postgres when DATABASE_URL is set, else the JSON file in DATA_DIR, else memory. */
+export async function openStore() {
+  const url = databaseUrl();
+  if (!url) return new Store(process.env.DATA_DIR || null);
+  const { connectPg } = await import('./pg_store.js');
+  return connectPg(url);
 }

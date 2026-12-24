@@ -29,9 +29,9 @@ export const DEMO_PASSWORD = 'quack-quack-1';
 
 /** Express middleware: attaches req.user when a valid token is sent. */
 export function attachUser(store) {
-  return (req, _res, next) => {
+  return async (req, _res, next) => {
     const m = /^Bearer\s+(.+)$/i.exec(req.get('authorization') ?? '');
-    req.user = m ? store.userByToken(m[1].trim()) : null;
+    req.user = m ? await store.userByToken(m[1].trim()) : null;
     next();
   };
 }

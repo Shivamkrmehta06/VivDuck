@@ -37,15 +37,15 @@ class _PagePickerState extends State<PagePicker> {
     final all = [...widget.pages, ...added];
     final total = all.fold<int>(0, (t, p) => t + p.bytes.length);
     final tooBig = added.where(
-      (p) => p.bytes.length > (p.isPdf ? maxPdfBytes : maxPhotoBytes),
+      (p) => p.bytes.length > maxUploadBytes,
     );
     setState(() {
       _error = tooBig.isNotEmpty
-          ? '${tooBig.first.name} is too large. Photos can be up to 5 MB and a PDF up to 10 MB.'
+          ? '${tooBig.first.name} is too large. A photo or PDF can be up to 3 MB.'
           : all.length > maxUploadPages
           ? 'Up to $maxUploadPages pages. Remove some, or combine them into one PDF.'
           : total > maxUploadBytes
-          ? 'The pages add up to more than 15 MB. Use fewer or smaller pages.'
+          ? 'The pages add up to more than 3 MB. Use fewer or smaller pages.'
           : null;
     });
     if (_error == null) widget.onChanged(all);
@@ -55,8 +55,8 @@ class _PagePickerState extends State<PagePicker> {
     try {
       final f = await ImagePicker().pickImage(
         source: ImageSource.camera,
-        maxWidth: 2200,
-        imageQuality: 85,
+        maxWidth: photoMaxWidth,
+        imageQuality: photoQuality,
       );
       if (f != null) _add([await _fromXFile(f)]);
     } catch (_) {
@@ -68,8 +68,8 @@ class _PagePickerState extends State<PagePicker> {
     try {
       // Resized and compressed like a camera shot, so phone photos fit.
       final files = await ImagePicker().pickMultiImage(
-        maxWidth: 2200,
-        imageQuality: 85,
+        maxWidth: photoMaxWidth,
+        imageQuality: photoQuality,
       );
       _add([for (final f in files) await _fromXFile(f)]);
     } catch (_) {

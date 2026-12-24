@@ -61,9 +61,14 @@ const followUpCount = 3;
 
 /// Upload limits from contract 07: pages of one answer or one answer sheet.
 const maxUploadPages = 10;
-const maxPhotoBytes = 5 * 1024 * 1024;
-const maxPdfBytes = 10 * 1024 * 1024;
-const maxUploadBytes = 15 * 1024 * 1024;
+
+/// All pages together, or one photo or PDF.
+const maxUploadBytes = 3 * 1024 * 1024;
+
+/// Photos are shrunk to this, so about ten pages fit in one upload while
+/// handwriting stays readable.
+const photoMaxWidth = 1600.0;
+const photoQuality = 70;
 
 /// Questions on one answer sheet (contract 10).
 const maxSheetQuestions = 10;
@@ -445,13 +450,13 @@ class MockVivaApi implements VivaApi {
   }) async {
     if (image.isEmpty) {
       throw const ApiException(
-        'Please upload a JPEG or PNG photo under 5 MB.',
+        'Please upload a JPEG or PNG photo under 3 MB.',
         status: 400,
       );
     }
-    if (image.length > 5 * 1024 * 1024) {
+    if (image.length > maxUploadBytes) {
       throw const ApiException(
-        'Please upload a JPEG or PNG photo under 5 MB.',
+        'Please upload a JPEG or PNG photo under 3 MB.',
         status: 400,
       );
     }
@@ -463,7 +468,7 @@ class MockVivaApi implements VivaApi {
   }
 
   static const _badDocument = ApiException(
-    'Please upload up to 10 JPEG or PNG pages (5 MB each) or a PDF (10 MB), under 15 MB in all.',
+    'Please upload up to 10 JPEG or PNG pages or a PDF, under 3 MB in all.',
     status: 400,
   );
 
@@ -471,8 +476,7 @@ class MockVivaApi implements VivaApi {
   static void _checkPages(List<UploadPage> pages) {
     var total = 0;
     for (final p in pages) {
-      final max = p.isPdf ? maxPdfBytes : maxPhotoBytes;
-      if (p.bytes.isEmpty || p.bytes.length > max) throw _badDocument;
+      if (p.bytes.isEmpty) throw _badDocument;
       total += p.bytes.length;
     }
     if (pages.isEmpty || pages.length > maxUploadPages) throw _badDocument;

@@ -371,7 +371,7 @@ void main() {
       );
       expect(
         () => api.transcribeDocument('binary_search', [
-          UploadPage(Uint8List(maxPhotoBytes + 1), 'image/jpeg', 'big.jpg'),
+          UploadPage(Uint8List(maxUploadBytes + 1), 'image/jpeg', 'big.jpg'),
         ]),
         throwsA(isA<ApiException>()),
       );
