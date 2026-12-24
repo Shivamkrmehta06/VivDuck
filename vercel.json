@@ -1,0 +1,21 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "npm ci --prefix backend --omit=dev",
+  "buildCommand": "bash scripts/vercel-build.sh",
+  "outputDirectory": "app/build/web",
+  "functions": {
+    "api/index.mjs": { "maxDuration": 300, "includeFiles": "shared/**", "excludeFiles": "app/**" }
+  },
+  "rewrites": [
+    { "source": "/:route(health|questions|auth|transcribe|sessions|teacher)", "destination": "/api" },
+    { "source": "/:route(health|questions|auth|transcribe|sessions|teacher)/:rest*", "destination": "/api" },
+    { "source": "/((?!api$|api/).*)", "destination": "/index.html" }
+  ],
+  "headers": [
+    {
+      "source": "/(index.html|flutter_bootstrap.js|flutter_service_worker.js|version.json|manifest.json)",
+      "headers": [{ "key": "Cache-Control", "value": "no-cache" }]
+    }
+  ]
+}

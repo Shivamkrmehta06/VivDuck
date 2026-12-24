@@ -1,0 +1,15 @@
+.env
+.env.*
+.DS_Store
+.freebuff
+.claude
+.github
+/build
+/docs
+app/build
+app/.dart_tool
+app/android
+app/ios
+backend/data
+backend/test
+node_modules
