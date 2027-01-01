@@ -3,6 +3,8 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'integrity.dart';
+
 /// A question a student can answer (00_questions.json): a teacher's, a
 /// sample, or the student's own ([Question.custom]).
 class Question {
@@ -19,6 +21,10 @@ class Question {
   /// Who set it, for teacher questions.
   final String? author;
 
+  /// The signed-in student's best finished score on it, 0-100; null when they
+  /// haven't finished it yet (still left to attempt).
+  final int? bestScore;
+
   const Question({
     required this.id,
     required this.title,
@@ -28,7 +34,14 @@ class Question {
     required this.points,
     this.origin = 'sample',
     this.author,
+    this.bestScore,
   });
+
+  bool get attempted => bestScore != null;
+
+  /// The subject to group it under.
+  String get subjectLabel =>
+      subject.trim().isEmpty ? 'General' : subject.trim();
 
   static const customId = 'custom';
 
@@ -54,6 +67,7 @@ class Question {
     points: (j['points'] as num?)?.toInt() ?? 0,
     origin: j['origin'] as String? ?? 'sample',
     author: j['author'] as String?,
+    bestScore: (j['best_score'] as num?)?.toInt(),
   );
 
   Map<String, dynamic> toJson() => {
@@ -65,6 +79,7 @@ class Question {
     'points': points,
     'origin': origin,
     if (author != null) 'author': author,
+    if (bestScore != null) 'best_score': bestScore,
   };
 }
 
@@ -151,11 +166,15 @@ class Transcription {
   final double confidence;
   final int unclearWords;
 
+  /// The question read from the page, when none was given (null if not found).
+  final String? question;
+
   const Transcription({
     required this.text,
     required this.legibility,
     required this.confidence,
     required this.unclearWords,
+    this.question,
   });
 
   bool get unclear => legibility == 'unclear';
@@ -165,6 +184,7 @@ class Transcription {
     legibility: j['legibility'] as String? ?? 'clear',
     confidence: (j['confidence'] as num?)?.toDouble() ?? 1,
     unclearWords: (j['unclear_words'] as num?)?.toInt() ?? 0,
+    question: j['question'] as String?,
   );
 }
 
@@ -296,6 +316,9 @@ class CreateSessionRequest {
   final Transcription? transcription;
   final bool transcriptionEdited;
 
+  /// Time away from the app while writing a typed answer.
+  final Away? away;
+
   const CreateSessionRequest({
     required this.studentName,
     required this.question,
@@ -304,6 +327,7 @@ class CreateSessionRequest {
     this.pasted = false,
     this.transcription,
     this.transcriptionEdited = false,
+    this.away,
   });
 
   String get title => question.title;
@@ -317,6 +341,7 @@ class CreateSessionRequest {
     pasted: pasted,
     transcription: transcription,
     transcriptionEdited: transcriptionEdited,
+    away: away,
   );
 
   Map<String, dynamic> toJson() => {
@@ -331,6 +356,7 @@ class CreateSessionRequest {
     'answer_text': answerText,
     'source': source,
     'pasted': pasted,
+    'away': ?away?.toJson(),
     'transcription': transcription == null
         ? null
         : {
@@ -413,7 +439,8 @@ class KeyPoint {
 }
 
 class ReviewReason {
-  final String code; // evidence_check | runs_differ | pasted | handwriting
+  final String
+  code; // evidence_check | runs_differ | pasted | handwriting | ai_rubric | ai_trap | left_app
   final String message;
   const ReviewReason(this.code, this.message);
 
@@ -429,6 +456,17 @@ class Review {
   const Review({required this.needsReview, required this.reasons});
 
   static const none = Review(needsReview: false, reasons: []);
+
+  /// Without the integrity reasons (ai_trap, left_app, slow_reply), which
+  /// only teachers see, so the hidden trap stays hidden from students.
+  Review get forStudent {
+    const teacherOnly = {'ai_trap', 'left_app', 'slow_reply'};
+    final r = [
+      for (final x in reasons)
+        if (!teacherOnly.contains(x.code)) x,
+    ];
+    return Review(needsReview: r.isNotEmpty, reasons: r);
+  }
 
   factory Review.fromJson(Map<String, dynamic>? j) => j == null
       ? none
@@ -486,6 +524,9 @@ class CreateSessionResponse {
   final String question;
   final String questionType;
 
+  /// Seconds the student has for the first follow-up (02_turn.json).
+  final int? timeLimitS;
+
   /// The question that was graded (its drafted title, for a custom question).
   final Question? questionInfo;
 
@@ -494,6 +535,7 @@ class CreateSessionResponse {
     required this.grade,
     required this.question,
     required this.questionType,
+    this.timeLimitS,
     this.questionInfo,
   });
 
@@ -503,6 +545,7 @@ class CreateSessionResponse {
         grade: Grade.fromJson(j['grade'] as Map<String, dynamic>),
         question: j['question'] as String,
         questionType: j['question_type'] as String? ?? 'probe',
+        timeLimitS: (j['time_limit_s'] as num?)?.toInt(),
         questionInfo: j['question_info'] == null
             ? null
             : Question.fromJson(j['question_info'] as Map<String, dynamic>),
@@ -515,16 +558,21 @@ class TurnResponse {
   final int round;
   final bool done;
 
+  /// Seconds the student has for the next follow-up; null when done.
+  final int? timeLimitS;
+
   const TurnResponse({
     required this.question,
     required this.questionType,
     required this.round,
     required this.done,
+    this.timeLimitS,
   });
 
   factory TurnResponse.fromJson(Map<String, dynamic> j) => TurnResponse(
     question: j['question'] as String?,
     questionType: j['question_type'] as String?,
+    timeLimitS: (j['time_limit_s'] as num?)?.toInt(),
     round: (j['round'] as num).toInt(),
     done: j['done'] as bool,
   );
@@ -551,6 +599,14 @@ class Report {
   final List<String> reviewNext;
   final int pasteFlags;
 
+  /// A hidden AI phrase was found, and time away from the app (contract 03).
+  final bool aiTrap;
+  final int leftCount;
+  final int awayMs;
+
+  /// Each follow-up's time against its limit (teachers only, contract 03).
+  final List<FollowUpTime> followUpTimes;
+
   const Report({
     required this.sessionId,
     required this.title,
@@ -565,6 +621,10 @@ class Report {
     required this.gaps,
     required this.reviewNext,
     required this.pasteFlags,
+    this.aiTrap = false,
+    this.leftCount = 0,
+    this.awayMs = 0,
+    this.followUpTimes = const [],
     this.questionId = '',
     this.questionPrompt = '',
     this.answerText = '',
@@ -598,6 +658,29 @@ class Report {
     gaps: List<String>.from(j['gaps'] as List),
     reviewNext: List<String>.from(j['review_next'] as List),
     pasteFlags: (j['paste_flags'] as num?)?.toInt() ?? 0,
+    aiTrap: j['integrity']?['ai_trap'] as bool? ?? false,
+    leftCount: (j['integrity']?['left_count'] as num?)?.toInt() ?? 0,
+    awayMs: (j['integrity']?['away_ms'] as num?)?.toInt() ?? 0,
+    followUpTimes: [
+      for (final f in (j['integrity']?['follow_ups'] as List? ?? const []))
+        FollowUpTime.fromJson(f as Map<String, dynamic>),
+    ],
+  );
+}
+
+/// How long one follow-up reply took, by the server's clock.
+class FollowUpTime {
+  final String type; // probe | what_if | trap
+  final int seconds;
+  final int limitS;
+  final bool late;
+  const FollowUpTime(this.type, this.seconds, this.limitS, this.late);
+
+  factory FollowUpTime.fromJson(Map<String, dynamic> j) => FollowUpTime(
+    j['type'] as String,
+    (j['seconds'] as num).toInt(),
+    (j['limit_s'] as num).toInt(),
+    j['late'] as bool? ?? false,
   );
 }
 

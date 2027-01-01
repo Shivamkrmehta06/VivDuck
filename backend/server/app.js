@@ -7,9 +7,9 @@ import express from 'express';
 import cors from 'cors';
 import { z } from 'zod';
 
-import { createEngine, AiError, AiNotConfigured } from '../ai/index.js';
+import { createEngine, AiError, AiBillingError, AiKeyError, AiNotConfigured } from '../ai/index.js';
 import { rubrics as defaultRubrics, questionOf, rubricFromDraft } from '../ai/rubrics.js';
-import { agreement, marksOf, verifyPoints } from '../ai/scoring.js';
+import { agreement, marksOf, verifyPoints, hasTrapPhrase, withIntegrity, studentReview, followUpLimit, FOLLOW_UP_GRACE_S } from '../ai/scoring.js';
 import { Store } from './store.js';
 import {
   attachUser,
@@ -28,11 +28,12 @@ const SAMPLES_FILE = path.resolve(here, '../../shared/contracts/04_teacher_summa
 const DEFAULT_PUBLIC_DIR = path.resolve(here, '../../app/build/web');
 
 const FOLLOW_UPS = 3;
-const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
-const MAX_PDF_BYTES = 10 * 1024 * 1024;
+/** Longer than any request may take (300 s on Vercel), so a lock only runs out when its request died. */
+const LOCK_MS = 330_000;
 /** One upload (photos or PDFs) for one answer or one answer sheet. */
 const MAX_PAGES = 10;
-const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
+// Base64 adds a third, and Vercel refuses requests over 4.5 MB.
+const MAX_UPLOAD_BYTES = 3 * 1024 * 1024;
 /** Questions on one answer sheet. */
 const MAX_SHEET_QUESTIONS = 10;
 const UPLOAD_PATHS = new Set(['/transcribe', '/teacher/sheets/read']);
@@ -42,8 +43,8 @@ const ERR = {
   notFound: 'session not found',
   inProgress: 'viva is still in progress',
   duck: 'The duck is having trouble thinking. Please try again.',
-  photo: 'Please upload a JPEG or PNG photo under 5 MB.',
-  document: 'Please upload up to 10 JPEG or PNG pages (5 MB each) or a PDF (10 MB), under 15 MB in all.',
+  photo: 'Please upload a JPEG or PNG photo under 3 MB.',
+  document: 'Please upload up to 10 JPEG or PNG pages or a PDF, under 3 MB in all.',
   notAQuestion:
     "That doesn't look like a question the duck can grade. Write a question that asks for an explanation in a few sentences or paragraphs.",
   noWriting: "We couldn't find any writing in that photo. Try again with the page filling the frame.",
@@ -61,6 +62,11 @@ const CustomQuestion = z.object({
   prompt: z.string().trim().min(10).max(3000),
   subject: z.string().trim().max(60).nullish(),
 });
+/** Times the student left the app while answering (each 2 s or more), and for how long in all. */
+const Away = z.object({
+  count: z.number().int().min(0).max(10000),
+  ms: z.number().int().min(0).max(86400000),
+});
 const CreateSession = z.object({
   student_name: z.string().trim().min(1).max(100),
   question_id: z.string().nullish(),
@@ -69,6 +75,7 @@ const CreateSession = z.object({
   source: z.enum(['typed', 'photo', 'document']).default('typed'),
   pasted: z.boolean().default(false),
   transcription: TranscriptionInfo.nullish(),
+  away: Away.nullish(),
 });
 const DraftRequest = z.object({
   prompt: z.string().trim().min(10).max(3000),
@@ -96,7 +103,7 @@ const QuestionDraft = z.object({
   trap: z.object({ false_claim: z.string().trim().min(5).max(400), truth: z.string().trim().min(5).max(500) }),
   what_if: z.string().trim().min(5).max(400),
 });
-const Turn = z.object({ text: z.string().trim().min(1).max(6000), pasted: z.boolean().default(false) });
+const Turn = z.object({ text: z.string().trim().min(1).max(6000), pasted: z.boolean().default(false), away: Away.nullish() });
 const Register = z.object({
   name: z.string().trim().min(1).max(100),
   email: z.string().trim().email(),
@@ -118,6 +125,8 @@ const Upload = z.object({
 /** One photo (image_base64 + mime_type), or several pages / a PDF (pages). */
 const Transcribe = z.object({
   question_id: z.string().nullish(),
+  /** The student's own question, if typed; without either, it is read from the page. */
+  question_text: z.string().trim().max(3000).nullish(),
   image_base64: z.string().min(1).nullish(),
   mime_type: z.enum(['image/jpeg', 'image/png']).nullish(),
   pages: z.array(Upload).min(1).max(MAX_PAGES).nullish(),
@@ -160,8 +169,8 @@ function rateLimit({ perMinute }) {
 }
 
 /**
- * Decodes uploaded pages for the model, or null when one is empty, too big,
- * or they are too big together.
+ * Decodes uploaded pages for the model, or null when one is empty or they are
+ * too big together.
  */
 function filesOf(pages) {
   let total = 0;
@@ -169,29 +178,35 @@ function filesOf(pages) {
   for (const p of pages) {
     const data = p.image_base64.replace(/^data:[^,]*,/, '');
     const n = Buffer.from(data, 'base64').length;
-    const max = p.mime_type === 'application/pdf' ? MAX_PDF_BYTES : MAX_PHOTO_BYTES;
-    if (n === 0 || n > max) return null;
+    if (n === 0) return null;
     total += n;
     files.push({ data, mimeType: p.mime_type });
   }
   return total <= MAX_UPLOAD_BYTES ? files : null;
 }
 
-function seedSamples(store) {
-  if (store.data.seeded || !fs.existsSync(SAMPLES_FILE)) return;
+async function seedSamples(store) {
+  if (!fs.existsSync(SAMPLES_FILE)) return;
   const rows = JSON.parse(fs.readFileSync(SAMPLES_FILE, 'utf8')).response.sessions;
   for (const row of rows) {
     const { teacher_score, ...summary } = row;
-    store.putSession({ id: row.session_id, sample: true, done: true, row: summary, teacher_score });
+    await store.addSession({ id: row.session_id, sample: true, done: true, row: summary, teacher_score });
   }
-  store.data.seeded = true;
-  store.save();
 }
 
-function seedDemoAccounts(store) {
+async function seedDemoAccounts(store) {
   for (const a of DEMO_ACCOUNTS) {
-    if (!store.userByEmail(a.email)) store.addUser({ ...a, password: hashPassword(DEMO_PASSWORD) });
+    if (!(await store.userByEmail(a.email))) await store.addUser({ ...a, password: hashPassword(DEMO_PASSWORD) });
   }
+}
+
+/** Adds the optional sample sessions and demo logins. Safe to run again. */
+export async function seedStore(
+  store,
+  { samples, demoAccounts } = { samples: process.env.SEED_SAMPLES === 'true', demoAccounts: process.env.SEED_DEMO_ACCOUNTS === 'true' },
+) {
+  if (samples) await seedSamples(store);
+  if (demoAccounts) await seedDemoAccounts(store);
 }
 
 // ── App ──────────────────────────────────────────────────────────────────────
@@ -201,18 +216,16 @@ export function createApp({
   store = new Store(process.env.DATA_DIR || null),
   rubrics = defaultRubrics,
   publicDir = process.env.PUBLIC_DIR ?? DEFAULT_PUBLIC_DIR,
-  seed = { samples: process.env.SEED_SAMPLES === 'true', demoAccounts: process.env.SEED_DEMO_ACCOUNTS === 'true' },
   limits = { aiPerMinute: Number(process.env.AI_RATE_PER_MINUTE ?? 40) },
   teacherInviteCode = process.env.TEACHER_INVITE_CODE || null,
+  /** Told about work that goes on after the response, so a serverless host keeps running for it. */
+  background = () => {},
 } = {}) {
-  if (seed.samples) seedSamples(store);
-  if (seed.demoAccounts) seedDemoAccounts(store);
-
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(cors());
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '5mb' }));
   app.use(attachUser(store));
   const aiLimit = rateLimit({ perMinute: limits.aiPerMinute });
 
@@ -222,43 +235,54 @@ export function createApp({
   };
 
   /** A preset rubric, or one a teacher or student wrote (kept after deletion for old sessions). */
-  const rubricOf = (id) => (id ? (rubrics.get(id) ?? store.question(id)?.rubric ?? null) : null);
+  const rubricOf = async (id) => (id ? (rubrics.get(id) ?? (await store.question(id))?.rubric ?? null) : null);
 
-  /** Questions students can pick: published teacher questions (newest first), then the presets. */
-  function questionList() {
-    const teacher = store
-      .questions()
+  /**
+   * Questions students can pick, newest teacher questions first. For a signed-in
+   * user each one carries best_score: their best finished result on it, or null
+   * when they haven't finished it yet.
+   */
+  async function questionList(user = null) {
+    const teacher = (await store.questions())
       .filter((q) => q.origin === 'teacher' && !q.archived)
       .sort((a, b) => b.created_at.localeCompare(a.created_at))
       .map((q) => ({ ...questionOf(q.rubric), origin: 'teacher', author: q.author_name ?? null }));
     const samples = [...rubrics.values()].map((r) => ({ ...questionOf(r), origin: 'sample', author: null }));
-    return [...teacher, ...samples];
+    const best = new Map();
+    if (user) {
+      for (const s of await store.sessionsOf(user.id)) {
+        if (!s.done || s.sample) continue;
+        const sc = s.report?.score_after ?? s.grade.score;
+        best.set(s.question_id, Math.max(best.get(s.question_id) ?? 0, sc));
+      }
+    }
+    return [...teacher, ...samples].map((q) => (user ? { ...q, best_score: best.get(q.id) ?? null } : q));
   }
 
-  // In-flight work that must not run twice for one session.
-  const busy = new Set();
+  // Reports being written by this server, so one isn't written twice here.
   const finalising = new Map();
 
+  /** The session's report, written now if it has none. The first one saved stays. */
   function finalise(s) {
     if (s.report) return Promise.resolve(s.report);
     if (!finalising.has(s.id)) {
-      const rubric = rubricOf(s.question_id);
-      const job = engine
-        // Older sessions have no trap of their own: they were asked the rubric's.
-        .finalise(rubric, { answer: s.answer_text, replies: s.replies.map((r) => r.text), grade: s.grade, trap: s.trap ?? rubric.trap })
-        .then((result) => {
-          s.report = result;
-          store.putSession(s);
-          return result;
-        })
-        .finally(() => finalising.delete(s.id));
+      const job = (async () => {
+        const rubric = await rubricOf(s.question_id);
+        const report = await engine
+          // Older sessions have no trap of their own: they were asked the rubric's.
+          .finalise(rubric, { answer: s.answer_text, replies: s.replies.map((r) => r.text), grade: s.grade, trap: s.trap ?? rubric.trap });
+        return (await store.patchSession(s.id, { report }, { ifNull: 'report' })).report;
+      })().finally(() => finalising.delete(s.id));
       finalising.set(s.id, job);
     }
     return finalising.get(s.id);
   }
 
-  function reportOf(s) {
-    const rubric = rubricOf(s.question_id);
+  /** Starts the report without waiting for it. If it fails, asking for the report tries again. */
+  const finaliseLater = (s) => background(finalise(s).catch(() => {}));
+
+  async function reportOf(s) {
+    const rubric = await rubricOf(s.question_id);
     return {
       session_id: s.id,
       question_id: s.question_id,
@@ -279,16 +303,17 @@ export function createApp({
       gaps: s.report.gaps,
       review_next: s.report.review_next,
       paste_flags: s.paste_flags,
+      integrity: { follow_ups: [], ...(s.integrity ?? { ai_trap: false, left_count: 0, away_ms: 0 }) },
     };
   }
 
-  function summaryRow(s) {
+  function summaryRow(s, titles) {
     if (s.sample) return { ...s.row, teacher_score: s.teacher_score ?? null, sample: true };
     return {
       session_id: s.id,
       student: s.student_name,
       question_id: s.question_id,
-      question_title: rubricOf(s.question_id)?.title ?? s.question_id,
+      question_title: titles.get(s.question_id) ?? s.question_id,
       score_before: s.grade.score,
       score_after: s.report.score_after,
       bloom_reached: s.report.bloom_reached,
@@ -303,15 +328,17 @@ export function createApp({
     };
   }
 
-  function classRows() {
+  async function classRows() {
+    const [sessions, questions] = await Promise.all([store.sessions(), store.questions()]);
+    const titles = new Map([...questions.map((q) => [q.id, q.rubric.title]), ...[...rubrics.values()].map((q) => [q.id, q.title])]);
     const rows = [];
-    for (const s of store.sessions()) {
+    for (const s of sessions) {
       if (!s.done) continue;
       if (!s.sample && !s.report) {
-        finalise(s).catch(() => {});
+        finaliseLater(s);
         continue;
       }
-      rows.push(summaryRow(s));
+      rows.push(summaryRow(s, titles));
     }
     return rows.sort((a, b) => b.finished_at.localeCompare(a.finished_at));
   }
@@ -319,11 +346,11 @@ export function createApp({
   // ── Health & questions ─────────────────────────────────────────────────────
 
   app.get('/health', (_req, res) => {
-    res.json({ ok: true, ai: engine.mode, model: engine.model });
+    res.json({ ok: true, ai: engine.mode, model: engine.model, store: store.kind });
   });
 
-  app.get('/questions', (_req, res) => {
-    res.json({ questions: questionList() });
+  app.get('/questions', async (req, res) => {
+    res.json({ questions: await questionList(req.user) });
   });
 
   app.post('/questions/draft', requireTeacher, aiLimit, async (req, res) => {
@@ -339,11 +366,11 @@ export function createApp({
     res.json({ draft });
   });
 
-  app.post('/questions', requireTeacher, (req, res) => {
+  app.post('/questions', requireTeacher, async (req, res) => {
     const b = parse(QuestionDraft, req.body);
     if (!b) return res.status(400).json({ error: ERR.invalid });
     const id = newId('q', 4);
-    const q = store.putQuestion({
+    const q = await store.putQuestion({
       id,
       origin: 'teacher',
       author_id: req.user.id,
@@ -355,17 +382,16 @@ export function createApp({
     res.status(201).json({ question: { ...questionOf(q.rubric), origin: 'teacher', author: q.author_name } });
   });
 
-  app.delete('/questions/:id', requireTeacher, (req, res) => {
-    const q = store.question(req.params.id);
+  app.delete('/questions/:id', requireTeacher, async (req, res) => {
+    const q = await store.question(req.params.id);
     if (!q || q.origin !== 'teacher' || q.archived) return res.status(404).json({ error: 'question not found' });
-    q.archived = true;
-    store.putQuestion(q);
+    await store.putQuestion({ ...q, archived: true });
     res.json({ ok: true });
   });
 
   // ── Auth ───────────────────────────────────────────────────────────────────
 
-  app.post('/auth/register', (req, res) => {
+  app.post('/auth/register', async (req, res) => {
     const b = parse(Register, req.body);
     if (!b) return res.status(400).json({ error: ERR.invalid });
     if (b.role === 'teacher' && teacherInviteCode && b.invite_code !== teacherInviteCode) {
@@ -373,30 +399,28 @@ export function createApp({
         error: b.invite_code ? "That teacher invite code isn't right." : 'Teacher accounts need an invite code from your school admin.',
       });
     }
-    if (store.userByEmail(b.email)) {
-      return res.status(409).json({ error: 'An account with this email already exists.' });
-    }
-    const user = store.addUser({
+    const user = await store.addUser({
       id: newId('u', 4),
       name: b.name,
       email: b.email.toLowerCase(),
       role: b.role,
       password: hashPassword(b.password),
     });
+    if (!user) return res.status(409).json({ error: 'An account with this email already exists.' });
     const token = newToken();
-    store.addToken(token, user.id);
+    await store.addToken(token, user.id);
     res.status(201).json({ token, user: publicUser(user) });
   });
 
-  app.post('/auth/login', (req, res) => {
+  app.post('/auth/login', async (req, res) => {
     const b = parse(Login, req.body);
     if (!b) return res.status(400).json({ error: ERR.invalid });
-    const user = store.userByEmail(b.email);
+    const user = await store.userByEmail(b.email);
     if (!user || !checkPassword(b.password, user.password)) {
       return res.status(401).json({ error: "That email and password don't match." });
     }
     const token = newToken();
-    store.addToken(token, user.id);
+    await store.addToken(token, user.id);
     res.json({ token, user: publicUser(user) });
   });
 
@@ -421,17 +445,15 @@ export function createApp({
     res.json({ user: publicUser(req.user) });
   });
 
-  app.patch('/auth/me', (req, res) => {
+  app.patch('/auth/me', async (req, res) => {
     const b = parse(ProfileUpdate, req.body);
     if (!b) return res.status(400).json({ error: 'Please enter your name.' });
     const user = editableUser(req, res);
     if (!user) return;
-    user.name = b.name;
-    store.save();
-    res.json({ user: publicUser(user) });
+    res.json({ user: publicUser(await store.patchUser(user.id, { name: b.name })) });
   });
 
-  app.post('/auth/password', (req, res) => {
+  app.post('/auth/password', async (req, res) => {
     const b = parse(PasswordChange, req.body);
     if (!b) return res.status(400).json({ error: 'The new password needs at least 8 characters.' });
     const user = editableUser(req, res);
@@ -439,10 +461,10 @@ export function createApp({
     if (!checkPassword(b.current_password, user.password)) {
       return res.status(401).json({ error: "Your current password isn't right." });
     }
-    user.password = hashPassword(b.new_password);
+    await store.patchUser(user.id, { password: hashPassword(b.new_password) });
     // Other devices signed in with the old password are signed out.
     const token = /^Bearer\s+(.+)$/i.exec(req.get('authorization') ?? '')[1].trim();
-    store.dropTokens(user.id, token);
+    await store.dropTokens(user.id, token);
     res.json({ ok: true });
   });
 
@@ -453,7 +475,7 @@ export function createApp({
     const pages = b?.pages ?? (b?.image_base64 && b.mime_type ? [{ image_base64: b.image_base64, mime_type: b.mime_type }] : null);
     const files = pages && filesOf(pages);
     if (!files) return res.status(400).json({ error: b?.pages || req.body?.pages ? ERR.document : ERR.photo });
-    const result = await engine.transcribe(rubricOf(b.question_id), files);
+    const result = await engine.transcribe(await rubricOf(b.question_id), files, { questionText: b.question_text });
     if (!result) return res.status(422).json({ error: ERR.noWriting });
     res.json(result);
   });
@@ -463,21 +485,22 @@ export function createApp({
   app.post('/sessions', aiLimit, async (req, res) => {
     const b = parse(CreateSession, req.body);
     if (!b || !!b.question_id === !!b.custom_question) return res.status(400).json({ error: ERR.invalid });
-    let rubric = rubricOf(b.question_id);
+    let rubric = await rubricOf(b.question_id);
     if (b.custom_question) {
       // The student's own question: draft a rubric for it, and keep it so the
       // report and the teacher can see exactly what it was graded against.
       const draft = await engine.draftRubric({ prompt: b.custom_question.prompt, subject: b.custom_question.subject ?? '' });
       if (!draft) return res.status(422).json({ error: ERR.notAQuestion });
       const id = newId('q', 4);
-      rubric = store.putQuestion({
+      rubric = rubricFromDraft(id, draft);
+      await store.putQuestion({
         id,
         origin: 'student',
         author_id: req.user?.id ?? null,
         author_name: b.student_name,
         created_at: new Date().toISOString(),
-        rubric: rubricFromDraft(id, draft),
-      }).rubric;
+        rubric,
+      });
     }
     if (!rubric) return res.status(400).json({ error: ERR.invalid });
     const grade = await engine.gradeAnswer(rubric, b.answer_text, {
@@ -485,9 +508,11 @@ export function createApp({
       transcription: b.source === 'typed' ? null : b.transcription,
       aiRubric: !!b.custom_question,
     });
+    const integrity = { ai_trap: hasTrapPhrase(b.answer_text), left_count: b.away?.count ?? 0, away_ms: b.away?.ms ?? 0, follow_ups: [] };
+    grade.review = withIntegrity(grade.review, integrity);
     const question = await engine.probeQuestion(rubric, b.answer_text, grade);
-    const s = store.putSession({
-      id: newId('s'),
+    const s = await store.addSession({
+      id: newId('s', 8),
       user_id: req.user?.id ?? null,
       student_name: b.student_name,
       question_id: rubric.id,
@@ -496,9 +521,13 @@ export function createApp({
       pasted: b.pasted,
       transcription: b.transcription ?? null,
       grade,
-      questions: [{ type: 'probe', text: question }],
+      // asked_at is the server's clock, so a reply's time can't be faked. The
+      // probe's clock starts when the student opens the follow-ups (/start),
+      // not while they read their grade.
+      questions: [{ type: 'probe', text: question, asked_at: null, limit_s: followUpLimit('probe', question, rubric.marks) }],
       replies: [],
       paste_flags: b.pasted ? 1 : 0,
+      integrity,
       done: false,
       created_at: new Date().toISOString(),
       finished_at: null,
@@ -506,20 +535,59 @@ export function createApp({
       teacher_score: null,
       teacher_note: null,
     });
-    res.status(201).json({ session_id: s.id, grade, question, question_type: 'probe', round: 0, question_info: questionOf(rubric) });
+    // Integrity reasons are for the teacher only (studentReview).
+    res.status(201).json({
+      session_id: s.id,
+      grade: { ...grade, review: studentReview(grade.review) },
+      question,
+      question_type: 'probe',
+      time_limit_s: s.questions[0].limit_s,
+      round: 0,
+      question_info: questionOf(rubric),
+    });
+  });
+
+  // The student opened the follow-ups: the first question's clock starts now.
+  // Only the first call counts, so reopening a viva can't reset the clock.
+  app.post('/sessions/:id/start', async (req, res) => {
+    let s = await store.session(req.params.id);
+    if (!s || s.sample) return res.status(404).json({ error: ERR.notFound });
+    const waiting = () => s.questions[0] && !s.questions[0].asked_at && s.replies.length === 0;
+    const key = waiting() ? await store.lockSession(s.id, LOCK_MS) : null;
+    if (key) {
+      try {
+        s = await store.session(s.id);
+        if (waiting()) {
+          const [q, ...rest] = s.questions;
+          s = await store.patchSession(s.id, { questions: [{ ...q, asked_at: new Date(Date.now()).toISOString() }, ...rest] });
+        }
+      } finally {
+        await store.unlockSession(s.id, key);
+      }
+    }
+    const first = s.questions[0];
+    res.json({ time_limit_s: first?.limit_s ?? null, started_at: first?.asked_at ?? null });
   });
 
   app.post('/sessions/:id/turn', aiLimit, async (req, res) => {
     const b = parse(Turn, req.body);
     if (!b) return res.status(400).json({ error: ERR.invalid });
-    const s = store.session(req.params.id);
+    let s = await store.session(req.params.id);
     if (!s || s.sample) return res.status(404).json({ error: ERR.notFound });
     if (s.done) return res.status(409).json({ error: 'This viva is already finished.' });
-    if (busy.has(s.id)) return res.status(409).json({ error: 'The duck is still thinking about your last answer.' });
-    busy.add(s.id);
+    const key = await store.lockSession(s.id, LOCK_MS);
+    if (!key) return res.status(409).json({ error: 'The duck is still thinking about your last answer.' });
     try {
-      const rubric = rubricOf(s.question_id);
-      const replies = [...s.replies, { text: b.text, pasted: b.pasted }];
+      // Read again now that no other request can change it.
+      s = await store.session(s.id);
+      if (s.done) return res.status(409).json({ error: 'This viva is already finished.' });
+      const rubric = await rubricOf(s.question_id);
+      // How long the student took on the question being answered.
+      const asked = s.questions[s.replies.length];
+      const seconds = asked?.asked_at ? Math.round((Date.now() - Date.parse(asked.asked_at)) / 1000) : null;
+      const timing =
+        seconds == null || !asked.limit_s ? {} : { seconds, limit_s: asked.limit_s, late: seconds > asked.limit_s + FOLLOW_UP_GRACE_S };
+      const replies = [...s.replies, { text: b.text, pasted: b.pasted, ...timing }];
       const round = replies.length;
       let next = null;
       if (round === 1) next = { type: 'what_if', text: await engine.whatIfQuestion(rubric, [s.answer_text, b.text]) };
@@ -530,31 +598,52 @@ export function createApp({
       }
       s.replies = replies;
       if (b.pasted) s.paste_flags += 1;
-      if (next) s.questions.push(next);
+      const was = s.integrity ?? { ai_trap: false, left_count: 0, away_ms: 0 };
+      s.integrity = {
+        ai_trap: was.ai_trap || hasTrapPhrase(b.text),
+        left_count: was.left_count + (b.away?.count ?? 0),
+        away_ms: was.away_ms + (b.away?.ms ?? 0),
+        follow_ups: [
+          ...(was.follow_ups ?? []),
+          ...(timing.limit_s ? [{ type: asked.type, seconds: timing.seconds, limit_s: timing.limit_s, late: timing.late }] : []),
+        ],
+      };
+      s.grade.review = withIntegrity(s.grade.review, s.integrity);
+      if (next) s.questions.push({ ...next, asked_at: new Date(Date.now()).toISOString(), limit_s: followUpLimit(next.type, next.text, rubric.marks) });
       if (round >= FOLLOW_UPS) {
         s.done = true;
         s.finished_at = new Date().toISOString();
       }
-      store.putSession(s);
-      if (s.done) finalise(s).catch(() => {}); // report is ready by the time the app asks
-      res.json({ question: next?.text ?? null, question_type: next?.type ?? null, round, done: s.done });
+      const { replies: r, questions, paste_flags, integrity, grade, done, finished_at, trap } = s;
+      await store.patchSession(s.id, { replies: r, questions, paste_flags, integrity, grade, done, finished_at, ...(trap ? { trap } : {}) });
+      if (s.done) finaliseLater(s); // report is ready by the time the app asks
+      res.json({
+        question: next?.text ?? null,
+        question_type: next?.type ?? null,
+        time_limit_s: next ? s.questions[s.questions.length - 1].limit_s : null,
+        round,
+        done: s.done,
+      });
     } finally {
-      busy.delete(s.id);
+      await store.unlockSession(s.id, key);
     }
   });
 
   app.get('/sessions/:id/report', async (req, res) => {
-    const s = store.session(req.params.id);
+    let s = await store.session(req.params.id);
     if (!s || s.sample) return res.status(404).json({ error: ERR.notFound });
     if (!s.done) return res.status(409).json({ error: ERR.inProgress });
-    await finalise(s);
-    res.json(reportOf(s));
+    s.report = await finalise(s);
+    const report = await reportOf(s);
+    if (req.user?.role === 'teacher') return res.json(report);
+    const { integrity: _hidden, ...forStudent } = report;
+    res.json({ ...forStudent, review: studentReview(report.review) });
   });
 
   // ── Teacher ────────────────────────────────────────────────────────────────
 
-  app.get('/teacher/summary', requireTeacher, (_req, res) => {
-    const sessions = classRows();
+  app.get('/teacher/summary', requireTeacher, async (_req, res) => {
+    const sessions = await classRows();
     const counts = new Map();
     for (const r of sessions) {
       if (!r.weakest_key_point || r.weakest_key_point === 'None') continue;
@@ -567,23 +656,21 @@ export function createApp({
     res.json({ assignment: 'All questions', sessions, agreement: agreement(sessions), weak_concepts });
   });
 
-  app.post('/sessions/:id/teacher_score', requireTeacher, (req, res) => {
+  app.post('/sessions/:id/teacher_score', requireTeacher, async (req, res) => {
     const b = parse(TeacherScore, req.body);
     if (!b) return res.status(400).json({ error: 'Score must be a whole number from 0 to 100.' });
-    const s = store.session(req.params.id);
+    let s = await store.session(req.params.id);
     if (!s || !s.done) return res.status(404).json({ error: ERR.notFound });
-    s.teacher_score = b.score;
-    s.teacher_note = b.note ?? null;
-    store.putSession(s);
-    res.json({ session_id: s.id, teacher_score: b.score, agreement: agreement(classRows()) });
+    await store.patchSession(s.id, { teacher_score: b.score, teacher_note: b.note ?? null });
+    res.json({ session_id: s.id, teacher_score: b.score, agreement: agreement(await classRows()) });
   });
 
   // ── Answer sheets (contract 10) ────────────────────────────────────────────
 
   /** The rubrics for [ids], or null when one is unknown or repeated. */
-  function sheetRubrics(ids) {
+  async function sheetRubrics(ids) {
     if (new Set(ids).size !== ids.length) return null;
-    const list = ids.map(rubricOf);
+    const list = await Promise.all(ids.map(rubricOf));
     return list.every(Boolean) ? list : null;
   }
 
@@ -603,7 +690,7 @@ export function createApp({
 
   app.post('/teacher/sheets/read', requireTeacher, aiLimit, async (req, res) => {
     const b = parse(SheetRead, req.body);
-    const rubricList = b && sheetRubrics(b.question_ids);
+    const rubricList = b && (await sheetRubrics(b.question_ids));
     if (!rubricList) return res.status(400).json({ error: b ? ERR.invalid : ERR.document });
     const files = filesOf(b.pages);
     if (!files) return res.status(400).json({ error: ERR.document });
@@ -614,7 +701,7 @@ export function createApp({
 
   app.post('/teacher/sheets', requireTeacher, aiLimit, async (req, res) => {
     const b = parse(SheetGrade, req.body);
-    const rubricList = b && sheetRubrics(b.answers.map((a) => a.question_id));
+    const rubricList = b && (await sheetRubrics(b.answers.map((a) => a.question_id)));
     if (!rubricList) return res.status(400).json({ error: ERR.invalid });
     const questions = [];
     // One question at a time: each is two model calls, and the free tier
@@ -642,8 +729,8 @@ export function createApp({
         grade,
       });
     }
-    const sh = store.putSheet({
-      id: newId('sh'),
+    const sh = await store.putSheet({
+      id: newId('sh', 8),
       student_name: b.student_name,
       teacher_id: req.user.id,
       teacher_name: req.user.name,
@@ -656,16 +743,15 @@ export function createApp({
     res.status(201).json({ ...sheetSummary(sh), items: sh.questions });
   });
 
-  app.get('/teacher/sheets', requireTeacher, (_req, res) => {
-    const sheets = store
-      .sheets()
+  app.get('/teacher/sheets', requireTeacher, async (_req, res) => {
+    const sheets = (await store.sheets())
       .sort((a, b) => b.created_at.localeCompare(a.created_at))
       .map(sheetSummary);
     res.json({ sheets });
   });
 
-  app.get('/teacher/sheets/:id', requireTeacher, (req, res) => {
-    const sh = store.sheet(req.params.id);
+  app.get('/teacher/sheets/:id', requireTeacher, async (req, res) => {
+    const sh = await store.sheet(req.params.id);
     if (!sh) return res.status(404).json({ error: 'answer sheet not found' });
     res.json({ ...sheetSummary(sh), items: sh.questions });
   });
@@ -694,6 +780,12 @@ export function createApp({
 
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, _next) => {
+    if (err instanceof AiBillingError) {
+      return res.status(503).json({ error: "Grading is paused: the AI service's credits have run out. Ask the admin to top up the Gemini project." });
+    }
+    if (err instanceof AiKeyError) {
+      return res.status(503).json({ error: 'Grading is unavailable: the AI key was rejected. Ask the admin to check the Gemini API key.' });
+    }
     if (err instanceof AiError) return res.status(502).json({ error: ERR.duck });
     if (err instanceof AiNotConfigured) {
       return res.status(503).json({ error: 'Grading is not set up on this server yet. Ask the admin to add a Gemini API key.' });

@@ -202,12 +202,19 @@ class MockGrader {
   static bool caughtTrap(String reply) => _disagree.hasMatch(reply);
 
   /// What a student would plausibly write by hand for [questionId], as the
-  /// AI would transcribe it, with one word it could not read.
-  static Transcription transcribe(String questionId) => Transcription(
+  /// AI would transcribe it, with one word it could not read. With no
+  /// question given and [readQuestion], the page's question is read too.
+  static Transcription transcribe(
+    String? questionId, {
+    bool readQuestion = false,
+  }) => Transcription(
     text: _handwritten[questionId] ?? _handwritten['binary_search']!,
     legibility: 'unclear',
     confidence: 0.74,
     unclearWords: 1,
+    question: questionId == null && readQuestion
+        ? 'Explain how binary search finds a value in a list, and why the list must be sorted.'
+        : null,
   );
 
   static const _handwritten = {

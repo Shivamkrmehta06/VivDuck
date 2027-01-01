@@ -87,6 +87,9 @@ class _TeacherScreenState extends State<TeacherScreen> {
 
 enum _Sort { recent, name, score, review }
 
+/// The phone dashboard's sections, one at a time instead of one long page.
+enum _Section { review, answers, insights }
+
 class _Dashboard extends StatefulWidget {
   final TeacherSummary summary;
   final VoidCallback onChanged;
@@ -101,6 +104,7 @@ class _DashboardState extends State<_Dashboard> {
   String? _questionId;
   _Sort _sort = _Sort.recent;
   bool _hideSamples = false;
+  _Section _section = _Section.review;
 
   List<SessionSummary> get _scoped => widget.summary.sessions
       .where((s) => _questionId == null || s.questionId == _questionId)
@@ -184,6 +188,45 @@ class _DashboardState extends State<_Dashboard> {
       sessions: sessions,
       agreement: agreement,
     );
+    final weakCard = _WeakConcepts(
+      items: widget.summary.weakConcepts,
+      total: widget.summary.sessions.length,
+    );
+    final bloomCard = _BloomSpread(sessions: sessions);
+    final visible = _visible;
+    final answersCard = VDCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _SessionsToolbar(
+            sort: _sort,
+            hideSamples: _hideSamples,
+            onQuery: (v) => setState(() => _query = v),
+            onSort: (v) => setState(() => _sort = v),
+            onHideSamples: (v) => setState(() => _hideSamples = v),
+          ),
+          const SizedBox(height: 12),
+          if (visible.isEmpty)
+            Padding(
+              padding: const EdgeInsets.all(28),
+              child: Center(
+                child: Text(
+                  'No answers match.',
+                  style: TextStyle(color: context.inkSoft),
+                ),
+              ),
+            )
+          else if (context.isPhone)
+            for (final x in visible)
+              _SessionCard(session: x, onTap: () => _open(x))
+          else ...[
+            const _TableHeader(),
+            for (final x in visible)
+              _SessionRow(session: x, onTap: () => _open(x)),
+          ],
+        ],
+      ),
+    );
 
     return SingleChildScrollView(
       child: PageBody(
@@ -212,38 +255,24 @@ class _DashboardState extends State<_Dashboard> {
                         ? context.text.headlineMedium
                         : context.text.displaySmall,
                   ),
-                  const SizedBox(height: 14),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      ChoiceChip(
-                        label: const Text('All questions'),
-                        selected: _questionId == null,
-                        onSelected: (_) => setState(() => _questionId = null),
-                        showCheckmark: false,
-                      ),
-                      for (final e in questions.entries)
-                        ChoiceChip(
-                          label: Text(e.value),
-                          selected: _questionId == e.key,
-                          onSelected: (_) =>
-                              setState(() => _questionId = e.key),
-                          showCheckmark: false,
-                        ),
-                    ],
+                  SizedBox(height: context.isPhone ? 10 : 14),
+                  _QuestionFilter(
+                    questions: questions,
+                    selected: _questionId,
+                    onSelected: (id) => setState(() => _questionId = id),
                   ),
                 ],
               ),
             ),
-            const SizedBox(height: 20),
+            SizedBox(height: context.isPhone ? 14 : 20),
             LayoutBuilder(
               builder: (context, c) {
                 final cols = c.maxWidth < 560 ? 2 : 4;
-                final w = (c.maxWidth - (cols - 1) * 14) / cols;
+                final gap = context.isPhone ? 10.0 : 14.0;
+                final w = (c.maxWidth - (cols - 1) * gap) / cols;
                 return Wrap(
-                  spacing: 14,
-                  runSpacing: 14,
+                  spacing: gap,
+                  runSpacing: gap,
                   children: [
                     for (var i = 0; i < tiles.length; i++)
                       SizedBox(
@@ -257,83 +286,75 @@ class _DashboardState extends State<_Dashboard> {
                 );
               },
             ),
-            const SizedBox(height: 20),
-            if (desktop)
-              IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(flex: 6, child: reviewQueue),
-                    const SizedBox(width: 20),
-                    Expanded(flex: 5, child: agreementCard),
-                  ],
-                ),
-              )
-            else ...[
-              reviewQueue,
-              const SizedBox(height: 20),
-              agreementCard,
-            ],
-            const SizedBox(height: 20),
-            VDCard(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _SessionsToolbar(
-                    sort: _sort,
-                    hideSamples: _hideSamples,
-                    onQuery: (v) => setState(() => _query = v),
-                    onSort: (v) => setState(() => _sort = v),
-                    onHideSamples: (v) => setState(() => _hideSamples = v),
-                  ),
-                  const SizedBox(height: 12),
-                  if (_visible.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.all(28),
-                      child: Center(
-                        child: Text(
-                          'No answers match.',
-                          style: TextStyle(color: context.inkSoft),
-                        ),
-                      ),
-                    )
-                  else if (context.isPhone)
-                    for (final x in _visible)
-                      _SessionCard(session: x, onTap: () => _open(x))
-                  else ...[
-                    const _TableHeader(),
-                    for (final x in _visible)
-                      _SessionRow(session: x, onTap: () => _open(x)),
-                  ],
-                ],
+            if (context.isPhone) ...[
+              const SizedBox(height: 16),
+              _SectionTabs(
+                section: _section,
+                reviewCount: queue.length,
+                answerCount: _visible.length,
+                onChanged: (v) => setState(() => _section = v),
               ),
-            ),
-            const SizedBox(height: 20),
-            if (desktop)
-              IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(
-                      child: _WeakConcepts(
-                        items: widget.summary.weakConcepts,
-                        total: widget.summary.sessions.length,
-                      ),
+              const SizedBox(height: 14),
+              AnimatedSwitcher(
+                duration: const Duration(milliseconds: 200),
+                child: KeyedSubtree(
+                  key: ValueKey(_section),
+                  child: switch (_section) {
+                    _Section.review => reviewQueue,
+                    _Section.answers => answersCard,
+                    _Section.insights => Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        agreementCard,
+                        const SizedBox(height: 14),
+                        weakCard,
+                        const SizedBox(height: 14),
+                        bloomCard,
+                      ],
                     ),
-                    const SizedBox(width: 20),
-                    Expanded(child: _BloomSpread(sessions: sessions)),
-                  ],
+                  },
                 ),
-              )
-            else ...[
-              _WeakConcepts(
-                items: widget.summary.weakConcepts,
-                total: widget.summary.sessions.length,
               ),
+              const SizedBox(height: 32),
+            ] else ...[
               const SizedBox(height: 20),
-              _BloomSpread(sessions: sessions),
+              if (desktop)
+                IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(flex: 6, child: reviewQueue),
+                      const SizedBox(width: 20),
+                      Expanded(flex: 5, child: agreementCard),
+                    ],
+                  ),
+                )
+              else ...[
+                reviewQueue,
+                const SizedBox(height: 20),
+                agreementCard,
+              ],
+              const SizedBox(height: 20),
+              answersCard,
+              const SizedBox(height: 20),
+              if (desktop)
+                IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(child: weakCard),
+                      const SizedBox(width: 20),
+                      Expanded(child: bloomCard),
+                    ],
+                  ),
+                )
+              else ...[
+                weakCard,
+                const SizedBox(height: 20),
+                bloomCard,
+              ],
+              const SizedBox(height: 40),
             ],
-            const SizedBox(height: 40),
           ],
         ),
       ),
@@ -359,6 +380,43 @@ class _Kpi extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = color == VD.ink ? context.ink : color;
+    if (context.isPhone) {
+      return VDCard(
+        padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                CountUp(
+                  value,
+                  suffix: suffix,
+                  style: context.text.headlineSmall?.copyWith(
+                    height: 1,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const Spacer(),
+                Icon(icon, color: c, size: 18),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+            ),
+            Text(
+              detail ?? ' ',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: context.inkSoft, fontSize: 11.5),
+            ),
+          ],
+        ),
+      );
+    }
     return VDCard(
       padding: const EdgeInsets.all(18),
       child: Column(
@@ -389,6 +447,10 @@ String _reasonLabel(String code) => switch (code) {
   'runs_differ' => 'Runs disagree',
   'pasted' => 'Pasted',
   'handwriting' => 'Handwriting unclear',
+  'ai_rubric' => 'AI rubric',
+  'ai_trap' => 'AI trap phrase',
+  'left_app' => 'Left the app',
+  'slow_reply' => 'Slow replies',
   _ => code,
 };
 
@@ -418,7 +480,9 @@ class _ReviewQueue extends StatelessWidget {
           ),
           const SizedBox(height: 4),
           Text(
-            'Grades VivDuck is unsure about. Enter your own score to clear one.',
+            context.isPhone
+                ? 'Tap one to check it and enter your own score.'
+                : 'Grades VivDuck is unsure about. Enter your own score to clear one.',
             style: TextStyle(color: context.inkSoft),
           ),
           const SizedBox(height: 12),
@@ -436,6 +500,8 @@ class _ReviewQueue extends StatelessWidget {
                 ],
               ),
             )
+          else if (context.isPhone)
+            for (final s in items) _PhoneReviewItem(session: s, onOpen: onOpen)
           else
             for (final s in items.take(6))
               InkWell(
@@ -988,7 +1054,7 @@ class _SessionCard extends StatelessWidget {
                 const SizedBox(height: 8),
                 _ScoreCell(session: s),
                 const SizedBox(height: 8),
-                _TeacherCell(session: s),
+                _TeacherCell(session: s, labelled: true),
               ],
             ),
           ),
@@ -1024,18 +1090,33 @@ class _StatusPill extends StatelessWidget {
 
 class _TeacherCell extends StatelessWidget {
   final SessionSummary session;
-  const _TeacherCell({required this.session});
+
+  /// On a phone card, where there is no column header to say what it is.
+  final bool labelled;
+  const _TeacherCell({required this.session, this.labelled = false});
 
   @override
   Widget build(BuildContext context) {
     final t = session.teacherScore;
+    final label = labelled
+        ? Text(
+            'Your score  ',
+            style: TextStyle(color: context.inkSoft, fontSize: 13),
+          )
+        : null;
     if (t == null) {
-      return Text('—', style: TextStyle(color: context.inkSoft));
+      return labelled
+          ? Text(
+              'Not scored by you yet',
+              style: TextStyle(color: context.inkSoft, fontSize: 13),
+            )
+          : Text('—', style: TextStyle(color: context.inkSoft));
     }
     final diff = t - session.scoreBefore;
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
+        ?label,
         Text('$t', style: const TextStyle(fontWeight: FontWeight.w600)),
         const SizedBox(width: 6),
         Text(
@@ -1371,6 +1452,164 @@ class _SessionSheetState extends State<_SessionSheet> {
             ],
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Question filter chips: one line that scrolls sideways on phones, wrapping
+/// rows on wider screens.
+class _QuestionFilter extends StatelessWidget {
+  final Map<String, String> questions;
+  final String? selected;
+  final ValueChanged<String?> onSelected;
+  const _QuestionFilter({
+    required this.questions,
+    required this.selected,
+    required this.onSelected,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final chips = [
+      ChoiceChip(
+        label: const Text('All questions'),
+        selected: selected == null,
+        onSelected: (_) => onSelected(null),
+        showCheckmark: false,
+      ),
+      for (final e in questions.entries)
+        ChoiceChip(
+          label: Text(e.value),
+          selected: selected == e.key,
+          onSelected: (_) => onSelected(e.key),
+          showCheckmark: false,
+        ),
+    ];
+    if (!context.isPhone) {
+      return Wrap(spacing: 8, runSpacing: 8, children: chips);
+    }
+    return SizedBox(
+      height: 40,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: chips.length,
+        separatorBuilder: (_, _) => const SizedBox(width: 8),
+        itemBuilder: (_, i) => Center(child: chips[i]),
+      ),
+    );
+  }
+}
+
+/// Review / Answers / Insights on the phone dashboard.
+class _SectionTabs extends StatelessWidget {
+  final _Section section;
+  final int reviewCount, answerCount;
+  final ValueChanged<_Section> onChanged;
+  const _SectionTabs({
+    required this.section,
+    required this.reviewCount,
+    required this.answerCount,
+    required this.onChanged,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: double.infinity,
+      child: SegmentedButton<_Section>(
+        showSelectedIcon: false,
+        segments: [
+          ButtonSegment(
+            value: _Section.review,
+            label: Text('Review ($reviewCount)'),
+          ),
+          ButtonSegment(
+            value: _Section.answers,
+            label: Text('Answers ($answerCount)'),
+          ),
+          const ButtonSegment(
+            value: _Section.insights,
+            label: Text('Insights'),
+          ),
+        ],
+        selected: {section},
+        onSelectionChanged: (s) => onChanged(s.first),
+      ),
+    );
+  }
+}
+
+/// One answer waiting for review, laid out for a phone: the whole row opens
+/// it, reasons as chips under the name.
+class _PhoneReviewItem extends StatelessWidget {
+  final SessionSummary session;
+  final ValueChanged<SessionSummary> onOpen;
+  const _PhoneReviewItem({required this.session, required this.onOpen});
+
+  @override
+  Widget build(BuildContext context) {
+    final s = session;
+    return Semantics(
+      button: true,
+      label: 'Review ${s.student}, ${s.questionTitle}, score ${s.scoreBefore}',
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => onOpen(s),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          decoration: BoxDecoration(
+            border: Border(top: BorderSide(color: context.line)),
+          ),
+          child: ExcludeSemantics(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            s.student,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                          Text(
+                            s.questionTitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: context.inkSoft,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Text('${s.scoreBefore}', style: context.text.titleLarge),
+                    Icon(Icons.chevron_right_rounded, color: context.inkSoft),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final r in s.reviewReasons)
+                      Pill(
+                        _reasonLabel(r.code),
+                        color: r.code == 'ai_trap' ? VD.missing : VD.partial,
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

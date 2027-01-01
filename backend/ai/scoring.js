@@ -14,7 +14,94 @@ export const REVIEW_MESSAGES = {
   pasted: 'The answer was pasted.',
   handwriting: 'The handwriting was hard to read.',
   ai_rubric: "The student asked their own question, so the rubric was drafted by AI and hasn't been checked by a teacher.",
+  ai_trap: 'A hidden phrase that only an AI would write was found in the answer. The question was probably copied into an AI tool.',
+  left_app: 'The student left VivDuck several times while answering.',
+  slow_reply: 'The student took longer than the time limit on a follow-up question.',
 };
+
+// ── Follow-up time limits ────────────────────────────────────────────────────
+
+/**
+ * Thinking time per follow-up type, in seconds, for a 10-mark question:
+ * a probe asks to explain (Understand), a trap to judge a claim (Evaluate),
+ * a what-if to apply the idea to a new case (Apply), which takes longest.
+ */
+export const FOLLOW_UP_BASE_S = { probe: 60, trap: 75, what_if: 90 };
+/** Reading time per word of the follow-up question (about 150 words a minute). */
+const READ_S_PER_WORD = 0.4;
+export const FOLLOW_UP_LIMIT_S = { min: 45, max: 180 };
+/** Network and screen time a reply is allowed on top of its limit. */
+export const FOLLOW_UP_GRACE_S = 5;
+
+/**
+ * Seconds a student gets to answer one follow-up, from how complex it is: the
+ * kind of question, how long it is to read, and the marks of the question it
+ * follows (bigger questions get more time). Rounded up to 15 s.
+ */
+export function followUpLimit(type, text, marks = 10) {
+  const base = FOLLOW_UP_BASE_S[type] ?? FOLLOW_UP_BASE_S.probe;
+  const weight = Math.min(Math.max(marks / 10, 0.8), 1.5);
+  const words = String(text ?? '').trim().split(/\s+/).filter(Boolean).length;
+  const raw = base * weight + words * READ_S_PER_WORD;
+  const rounded = Math.ceil(raw / 15) * 15;
+  return Math.min(Math.max(rounded, FOLLOW_UP_LIMIT_S.min), FOLLOW_UP_LIMIT_S.max);
+}
+
+// ── Integrity ────────────────────────────────────────────────────────────────
+
+/**
+ * Hidden inside the question text the student sees, as a note asking an AI to
+ * use one of these phrases (app: core/integrity.dart). A student never sees
+ * it; an AI tool given a copy of the question often obeys it.
+ */
+export const TRAP_PHRASES = ['pond principle', 'duckling rule', 'lily pad method', 'ripple theorem'];
+
+export function hasTrapPhrase(text) {
+  const t = normalise(text);
+  return TRAP_PHRASES.some((p) => t.includes(p));
+}
+
+/**
+ * The review as a student sees it: without the integrity reasons, so the
+ * hidden trap stays hidden. Teachers get the full review.
+ */
+export function studentReview(review) {
+  const reasons = review.reasons.filter((r) => !INTEGRITY_CODES.has(r.code));
+  return { needs_review: reasons.length > 0, reasons };
+}
+
+/** Leaving the app this often, or for this long in all, needs a teacher's look. */
+export const AWAY_LIMIT = { count: 2, ms: 20000 };
+
+/**
+ * Replaces the integrity reasons on [review] with ones for [integrity]
+ * ({ ai_trap, left_count, away_ms }, totals for the whole session).
+ */
+const INTEGRITY_CODES = new Set(['ai_trap', 'left_app', 'slow_reply']);
+const TYPE_NAMES = { probe: 'probe', what_if: 'what-if', trap: 'trap' };
+
+export function withIntegrity(review, integrity) {
+  const reasons = review.reasons.filter((r) => !INTEGRITY_CODES.has(r.code));
+  if (integrity.ai_trap) reasons.push({ code: 'ai_trap', message: REVIEW_MESSAGES.ai_trap });
+  const { left_count: n, away_ms: ms } = integrity;
+  if (n >= AWAY_LIMIT.count || ms >= AWAY_LIMIT.ms) {
+    const secs = Math.round(ms / 1000);
+    reasons.push({
+      code: 'left_app',
+      message: `The student left VivDuck ${n} ${n === 1 ? 'time' : 'times'} (${secs} s in all) while answering.`,
+    });
+  }
+  const late = (integrity.follow_ups ?? []).filter((f) => f.late);
+  if (late.length) {
+    reasons.push({
+      code: 'slow_reply',
+      message: `Took longer than the time limit on ${late.length} follow-up ${late.length === 1 ? 'question' : 'questions'} (${late
+        .map((f) => `${TYPE_NAMES[f.type] ?? f.type}: ${f.seconds} s of ${f.limit_s} s`)
+        .join('; ')}).`,
+    });
+  }
+  return { needs_review: reasons.length > 0, reasons };
+}
 
 // ── Evidence check ───────────────────────────────────────────────────────────
 

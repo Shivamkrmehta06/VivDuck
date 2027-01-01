@@ -80,6 +80,9 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('Choose a question'), findsOneWidget);
+      // Subjects come first; the question is inside its subject.
+      await tester.tap(find.text('Algorithms').first);
+      await tester.pump(const Duration(milliseconds: 300));
       await tester.tap(find.text('Binary search').first);
       await tester.pump(const Duration(milliseconds: 300));
       await tester.enterText(find.byType(TextField).last, _longCode);

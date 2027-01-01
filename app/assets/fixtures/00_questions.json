@@ -2,7 +2,7 @@
   "title": "List Questions",
   "method": "GET",
   "path": "/questions",
-  "notes": "Questions a student can pick: questions published by teachers (origin \"teacher\", newest first), then the hand-checked sample questions (origin \"sample\"). Rubrics stay on the server; only the question is sent. Students can also answer their own question (see 01, custom_question).",
+  "notes": "Questions a student can pick: questions published by teachers (origin \"teacher\", newest first), then the hand-checked sample questions (origin \"sample\"). Rubrics stay on the server; only the question is sent. Students can also answer their own question (see 01, custom_question). When the request is signed in, each question also has best_score: the user's best finished score on it (0-100, score_after when the report is ready), or null when they have not finished it yet. Without a sign-in best_score is left out.",
   "response": {
     "questions": [
       {
@@ -13,7 +13,8 @@
         "marks": 10,
         "points": 6,
         "origin": "sample",
-        "author": null
+        "author": null,
+        "best_score": null
       }
     ]
   }

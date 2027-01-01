@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/api.dart';
+import '../core/integrity.dart';
 import '../core/models.dart';
 
 /// A single change that adds more than this many characters is a paste.
@@ -23,15 +24,27 @@ class VivaMessage {
   final String? type; // opening | probe | what_if | trap | done
   final bool pasted;
 
-  const VivaMessage.duck(this.text, this.type)
+  /// For a follow-up question: seconds to answer it, and when it was asked
+  /// (kept when the viva is saved, so the countdown carries on).
+  final int? limitS;
+  final DateTime? askedAt;
+
+  const VivaMessage.duck(this.text, this.type, {this.limitS, this.askedAt})
     : fromDuck = true,
       pasted = false;
   const VivaMessage.student(this.text, {this.pasted = false})
     : fromDuck = false,
-      type = null;
+      type = null,
+      limitS = null,
+      askedAt = null;
 
   factory VivaMessage.fromJson(Map<String, dynamic> j) => j['duck'] == true
-      ? VivaMessage.duck(j['text'] as String, j['type'] as String?)
+      ? VivaMessage.duck(
+          j['text'] as String,
+          j['type'] as String?,
+          limitS: (j['limit_s'] as num?)?.toInt(),
+          askedAt: DateTime.tryParse(j['asked_at'] as String? ?? ''),
+        )
       : VivaMessage.student(j['text'] as String, pasted: j['pasted'] == true);
 
   Map<String, dynamic> toJson() => {
@@ -39,6 +52,8 @@ class VivaMessage {
     'text': text,
     if (type != null) 'type': type,
     if (pasted) 'pasted': true,
+    if (limitS != null) 'limit_s': limitS,
+    if (askedAt != null) 'asked_at': askedAt!.toIso8601String(),
   };
 }
 
@@ -73,6 +88,9 @@ class SessionController extends ChangeNotifier {
   /// The server no longer knows this session, so it can't be continued.
   bool expired = false;
 
+  /// The follow-ups were opened, so the first one's clock is running.
+  bool started = false;
+
   /// The last student message has no reply yet, so [retry] can resend it.
   bool get awaitingReply => messages.isNotEmpty && !messages.last.fromDuck;
 
@@ -88,7 +106,7 @@ class SessionController extends ChangeNotifier {
       final res = await _api.createSession(req);
       loading = false;
       final info = res.questionInfo;
-      await attach(
+      await _attach(
         res.sessionId,
         req.question.isCustom && info != null
             ? req.withQuestion(
@@ -98,6 +116,7 @@ class SessionController extends ChangeNotifier {
         res.grade,
         res.question,
         res.questionType,
+        firstLimit: res.timeLimitS,
       );
     } on ApiException catch (e) {
       loading = false;
@@ -114,19 +133,59 @@ class SessionController extends ChangeNotifier {
     Grade grade,
     String firstQuestion, [
     String firstType = 'probe',
-  ]) async {
+  ]) => _attach(id, req, grade, firstQuestion, firstType);
+
+  Future<void> _attach(
+    String id,
+    CreateSessionRequest req,
+    Grade grade,
+    String firstQuestion,
+    String firstType, {
+    int? firstLimit,
+  }) async {
     sessionId = id;
     request = req;
     this.grade = grade;
     messages
       ..clear()
       ..add(VivaMessage.duck(_opening(req), 'opening'))
-      ..add(VivaMessage.duck(firstQuestion, firstType));
+      ..add(
+        VivaMessage.duck(
+          firstQuestion,
+          firstType,
+          limitS: firstLimit,
+          askedAt: DateTime.now(),
+        ),
+      );
     round = 0;
     finished = false;
     error = null;
     notifyListeners();
     await _save();
+  }
+
+  /// Starts the first follow-up's clock, on the server and on screen, the
+  /// first time the follow-ups are opened. Reopening a viva doesn't reset it.
+  Future<void> startFollowUps() async {
+    if (started || sessionId == null || round > 0) return;
+    started = true;
+    final i = messages.lastIndexWhere((m) => m.fromDuck);
+    if (i >= 0) {
+      final m = messages[i];
+      messages[i] = VivaMessage.duck(
+        m.text,
+        m.type,
+        limitS: m.limitS,
+        askedAt: DateTime.now(),
+      );
+    }
+    notifyListeners();
+    await _save();
+    try {
+      await _api.startFollowUps(sessionId!);
+    } on ApiException {
+      // The answers still count; only the first reply goes untimed.
+    }
   }
 
   static String _opening(CreateSessionRequest req) {
@@ -143,11 +202,16 @@ class SessionController extends ChangeNotifier {
         'understand what you wrote. Your score can go up as you answer.';
   }
 
-  Future<void> sendAnswer(String text, {required bool pasted}) async {
+  /// [away] is the time away from the app while writing this reply.
+  Future<void> sendAnswer(
+    String text, {
+    required bool pasted,
+    Away? away,
+  }) async {
     final t = text.trim();
     if (t.isEmpty || loading || finished || expired || awaitingReply) return;
     messages.add(VivaMessage.student(t, pasted: pasted));
-    await _send(t, pasted);
+    await _send(t, pasted, away);
   }
 
   /// Sends the last unanswered message again after a failure.
@@ -157,13 +221,18 @@ class SessionController extends ChangeNotifier {
     await _send(last.text, last.pasted);
   }
 
-  Future<void> _send(String text, bool pasted) async {
+  Future<void> _send(String text, bool pasted, [Away? away]) async {
     loading = true;
     error = null;
     notifyListeners();
     await _save();
     try {
-      final res = await _api.submitTurn(sessionId!, text, pasted: pasted);
+      final res = await _api.submitTurn(
+        sessionId!,
+        text,
+        pasted: pasted,
+        away: away,
+      );
       round = res.round;
       if (res.done) {
         finished = true;
@@ -176,7 +245,14 @@ class SessionController extends ChangeNotifier {
         );
         await _clearSaved();
       } else {
-        messages.add(VivaMessage.duck(res.question ?? '…', res.questionType));
+        messages.add(
+          VivaMessage.duck(
+            res.question ?? '…',
+            res.questionType,
+            limitS: res.timeLimitS,
+            askedAt: DateTime.now(),
+          ),
+        );
         await _save();
       }
     } on ApiException catch (e) {
@@ -222,6 +298,7 @@ class SessionController extends ChangeNotifier {
           'request': request!.toStore(),
           'grade': grade?.toJson(),
           'round': round,
+          'started': started,
           'messages': [for (final m in messages) m.toJson()],
         }),
       );
@@ -272,7 +349,8 @@ class SessionController extends ChangeNotifier {
         ..grade = j['grade'] == null
             ? null
             : Grade.fromJson(j['grade'] as Map<String, dynamic>)
-        ..round = j['round'] as int;
+        ..round = j['round'] as int
+        ..started = j['started'] == true;
       c.messages.addAll([
         for (final m in j['messages'] as List)
           VivaMessage.fromJson(m as Map<String, dynamic>),

@@ -276,6 +276,11 @@ class VDTopBar extends StatelessWidget {
         ),
       );
     }
+    // Phones have room for two actions beside the logo and account; the theme
+    // toggle goes first (it can be changed from the other screens).
+    final shown = context.isPhone && actions.length > 2
+        ? actions.where((a) => a is! ThemeToggle).toList()
+        : actions;
     return Padding(
       padding: EdgeInsets.symmetric(vertical: context.isPhone ? 10 : 18),
       child: Row(
@@ -305,7 +310,7 @@ class VDTopBar extends StatelessWidget {
                 child: Icon(Icons.science_outlined, size: 20, color: VD.teal),
               ),
             ),
-          ...actions,
+          ...shown,
           if (showAccount) const AccountButton(),
         ],
       ),
@@ -651,7 +656,8 @@ class ThemeToggle extends StatelessWidget {
   }
 }
 
-final themeMode = ValueNotifier(ThemeMode.system);
+/// Starts at night: the home page's pond glows best with the sun off.
+final themeMode = ValueNotifier(ThemeMode.dark);
 
 /// Route with a gentle fade + rise transition.
 Route<T> vdRoute<T>(Widget page) => PageRouteBuilder<T>(

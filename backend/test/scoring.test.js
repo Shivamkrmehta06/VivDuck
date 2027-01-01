@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
-import { quoteFound, verifyPoints, score, mergeUp, reviewOf, agreement } from '../ai/scoring.js';
+import { quoteFound, verifyPoints, score, mergeUp, reviewOf, agreement, hasTrapPhrase, withIntegrity, followUpLimit } from '../ai/scoring.js';
 import { rubrics } from '../ai/rubrics.js';
 
 const rubric = rubrics.get('binary_search');
@@ -47,6 +47,30 @@ test('review reasons follow the contract codes', () => {
   const r = reviewOf({ runs: [40, 60], evidenceFailed: 1, pasted: true, transcription: { legibility: 'unclear' } });
   assert.deepEqual(r.reasons.map((x) => x.code), ['evidence_check', 'runs_differ', 'pasted', 'handwriting']);
   assert.equal(reviewOf({ runs: [70, 78] }).needs_review, false);
+});
+
+test('integrity reasons: hidden AI phrase and leaving the app', () => {
+  assert.equal(hasTrapPhrase('It follows the  Pond   Principle of halving.'), true);
+  assert.equal(hasTrapPhrase('A pond has ducks.'), false);
+  const base = reviewOf({ runs: [70, 72], pasted: true });
+  const clean = withIntegrity(base, { ai_trap: false, left_count: 1, away_ms: 5000 });
+  assert.deepEqual(clean.reasons.map((r) => r.code), ['pasted']);
+  const flagged = withIntegrity(base, { ai_trap: true, left_count: 3, away_ms: 42000 });
+  assert.deepEqual(flagged.reasons.map((r) => r.code), ['pasted', 'ai_trap', 'left_app']);
+  assert.match(flagged.reasons[2].message, /3 times \(42 s/);
+  // Applying it again replaces the old integrity reasons instead of adding more.
+  assert.equal(withIntegrity(flagged, { ai_trap: true, left_count: 4, away_ms: 50000 }).reasons.length, 3);
+  assert.equal(withIntegrity(reviewOf({ runs: [70, 72] }), { ai_trap: false, left_count: 0, away_ms: 0 }).needs_review, false);
+});
+
+test('follow-up time limits grow with complexity', () => {
+  const q = 'What happens if the value appears three times in the list?';
+  assert.ok(followUpLimit('what_if', q) > followUpLimit('probe', q), 'applying takes longer than explaining');
+  assert.ok(followUpLimit('probe', q, 20) > followUpLimit('probe', q, 10), 'bigger questions get more time');
+  assert.ok(followUpLimit('probe', q + ' ' + 'word '.repeat(60)) > followUpLimit('probe', q), 'longer to read, more time');
+  assert.equal(followUpLimit('probe', q) % 15, 0);
+  assert.equal(followUpLimit('what_if', 'x '.repeat(500), 100), 180, 'capped');
+  assert.equal(followUpLimit('probe', 'Why?', 1), 60 * 0.8 < 45 ? 45 : 60, 'small questions still get at least 45 s');
 });
 
 test('agreement matches the contract sample', () => {

@@ -12,3 +12,8 @@ app/android
 app/ios
 app/.flutter-plugins-dependencies
 **/*.iml
+
+.env*
+**/.env*
+.vercel
+.freebuff

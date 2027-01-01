@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><title>Pond scene</title>
+<style>html,body{margin:0;background:#0b0f1a}#h{position:relative;width:100vw;height:560px}</style>
+<div id="h"></div>
+<script type="module">
+  import { mount } from '/scene/pond.js';
+  const h = document.getElementById('h');
+  const layout = { duckX: innerWidth * 0.75, waterY: 400, duckH: 280 };
+  window.api = mount(h, { layout, onReady: () => (document.title = 'ready'), onFail: (w) => (document.title = 'failed: ' + w) });
+  addEventListener('pointermove', (e) => api.setPointer(e.clientX, e.clientY));
+  addEventListener('pointerdown', (e) => api.splash(e.clientX, e.clientY));
+</script>

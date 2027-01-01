@@ -1,11 +1,12 @@
 import './env.js';
-import { createApp } from './app.js';
-import { Store } from './store.js';
+import { createApp, seedStore } from './app.js';
+import { openStore } from './store.js';
 import { createEngine } from '../ai/index.js';
 
 const PORT = process.env.PORT ?? 8000;
 const engine = createEngine();
-const store = new Store(process.env.DATA_DIR || null);
+const store = await openStore();
+await seedStore(store);
 const app = createApp({ engine, store });
 
 const server = app.listen(PORT, '0.0.0.0', () => {
@@ -17,13 +18,15 @@ const server = app.listen(PORT, '0.0.0.0', () => {
       not_configured: 'AI: NOT CONFIGURED. Set LLM_API_KEY; grading returns 503 until then.',
     }[engine.mode],
   );
-  console.log(`Data: ${store.file ?? 'in memory only (set DATA_DIR to keep it)'}`);
+  console.log(`Data: ${{ postgres: 'Postgres (DATABASE_URL)', file: store.file, memory: 'in memory only (set DATA_DIR or DATABASE_URL to keep it)' }[store.kind]}`);
 });
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
-    store.flush();
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 3000).unref();
+    server.close(async () => {
+      await store.close();
+      process.exit(0);
+    });
+    setTimeout(() => store.close().finally(() => process.exit(0)), 3000).unref();
   });
 }

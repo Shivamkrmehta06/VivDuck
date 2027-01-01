@@ -6,7 +6,7 @@
 // for the keyword grader (tests, or OFFLINE_GRADER=true for a no-network demo).
 import { z } from 'zod';
 
-import { gemini, AiError, MODEL } from './llm.js';
+import { gemini, AiError, AiBillingError, AiKeyError, MODEL } from './llm.js';
 import * as kw from './keyword.js';
 import {
   STATUSES,
@@ -19,7 +19,7 @@ import {
   weakestStatement,
 } from './scoring.js';
 
-export { AiError };
+export { AiError, AiBillingError, AiKeyError };
 
 /** No model configured: the routes answer 503 instead of grading with a stand-in. */
 export class AiNotConfigured extends Error {}
@@ -78,6 +78,7 @@ const DraftSchema = z.object({
 
 const TranscriptSchema = z.object({
   has_writing: z.boolean(),
+  question: z.string(),
   text: z.string(),
   confidence: z.number().min(0).max(1),
 });
@@ -325,28 +326,47 @@ The truth: ${trap.truth}
 
   /**
    * Word-for-word transcription of a handwritten answer to one question
-   * (contract 07). [pages] are photos or PDFs, in reading order.
+   * (contract 07). [pages] are photos or PDFs, in reading order. The question
+   * is the rubric's, or [questionText] for the student's own; when neither is
+   * given it is read from the pages and returned as `question` (null if none).
    */
-  async function transcribe(rubric, pages) {
+  async function transcribe(rubric, pages, { questionText } = {}) {
+    const known = rubric?.prompt ?? (questionText?.trim() || null);
     let out;
     if (llm) {
       const many = pages.length > 1 || pages[0].mimeType === 'application/pdf';
       const intro =
         pages.length > 1 ? `These ${pages.length} files are the pages, in order, of` : many ? 'This document should contain' : 'This photo should contain';
+      const questionRules = known
+        ? `- question: "".
+- The page may also show the question itself (printed, or copied out by the student). Leave it out of text.`
+        : `- question: the question being answered, word for word, without its number or label (Q1, 1., Question:). It may be printed or handwritten, usually before the answer. "" if the pages do not show one.
+- Never put the question's words in text.`;
       out = await llm({
         system: TRANSCRIBER,
-        prompt: `${intro} a student's handwritten answer to: "${rubric?.prompt ?? 'an exam question'}".
+        prompt: `${intro} a student's handwritten answer to ${known ? `<question>\n${known}\n</question>` : 'an exam question that should be shown on the page'}.
 - has_writing: false if there is no handwriting at all.
-- text: the handwriting word for word, in reading order${many ? ', continuing from one page to the next without page numbers or headers' : ''}. Write [?] for each word you cannot read. Keep the student's mistakes. Ignore crossed-out words.
+${questionRules}
+- text: the student's handwritten answer word for word, in reading order${many ? ', continuing from one page to the next without page numbers or headers' : ''}. Write [?] for each word you cannot read. Keep the student's mistakes. Ignore crossed-out words.
 - confidence: from 0 to 1, how sure you are that the transcription is exactly right.`,
         schema: TranscriptSchema,
         files: pages,
         temperature: 0,
       });
     } else {
-      out = { has_writing: true, text: kw.HANDWRITTEN[rubric?.id] ?? kw.HANDWRITTEN.binary_search, confidence: 0.74 };
+      out = {
+        has_writing: true,
+        question: known ? '' : kw.HANDWRITTEN_QUESTION,
+        text: kw.HANDWRITTEN[rubric?.id] ?? kw.HANDWRITTEN.binary_search,
+        confidence: 0.74,
+      };
     }
-    return out.has_writing ? transcriptOf(out) : null;
+    if (!out.has_writing) return null;
+    const t = transcriptOf(out);
+    if (!t) return null;
+    // Only a question the student didn't give us, and long enough to grade.
+    const found = known ? '' : out.question.trim();
+    return { ...t, question: found.length >= 10 ? found : null };
   }
 
   /**

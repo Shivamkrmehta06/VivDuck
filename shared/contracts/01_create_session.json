@@ -2,14 +2,16 @@
   "title": "Submit Answer (creates a session)",
   "method": "POST",
   "path": "/sessions",
-  "notes": "Grades the answer against the question's rubric twice and returns the grade plus the first follow-up question. score = the rounded mean of the two runs. Every solid or partial point must carry a quote copied exactly from answer_text; a point whose quote is not found is set to missing and adds an evidence_check review reason. needs_review is true when any reason applies. Send question_id OR custom_question, not both. With custom_question the server drafts a rubric with AI, grades against it and adds the ai_rubric review reason. question_info describes the question that was graded.",
+  "notes": "Grades the answer against the question's rubric twice and returns the grade plus the first follow-up question. score = the rounded mean of the two runs. Every solid or partial point must carry a quote copied exactly from answer_text; a point whose quote is not found is set to missing and adds an evidence_check review reason. needs_review is true when any reason applies. Send question_id OR custom_question, not both. With custom_question the server drafts a rubric with AI, grades against it and adds the ai_rubric review reason. question_info describes the question that was graded. away (optional) is how many times the student left the app while writing (each absence of 2 s or more) and for how long in all; leaving 2 or more times, or for 20 s or more in all, adds a left_app review reason. An answer containing one of the hidden AI phrases (see trap_phrases) adds an ai_trap review reason. Both are re-checked after every follow-up with the session totals. time_limit_s is how long the student has for the first follow-up (see 02). ai_trap, left_app and slow_reply are for teachers only: they are left out of the review the student gets back (this response and their own report).",
+  "trap_phrases": ["pond principle", "duckling rule", "lily pad method", "ripple theorem"],
   "request": {
     "student_name": "Alice Nguyen",
     "question_id": "binary_search",
     "answer_text": "Binary search only works on a sorted list. It looks at the middle element and compares it with the target. If the target is bigger it throws away the left half, otherwise the right half. It keeps halving until it finds the value or there is nothing left, so it takes about log n steps.",
     "source": "typed",
     "pasted": false,
-    "transcription": null
+    "transcription": null,
+    "away": { "count": 0, "ms": 0 }
   },
   "request_photo_example": {
     "student_name": "Rahul Verma",
@@ -56,6 +58,7 @@
     },
     "question": "You said the list has to be sorted. What exactly goes wrong if it isn't?",
     "question_type": "probe",
+    "time_limit_s": 75,
     "round": 0,
     "question_info": {
       "id": "binary_search",
@@ -71,7 +74,10 @@
     "runs_differ": "The two grading runs differ by more than 10 points.",
     "pasted": "The answer was pasted.",
     "handwriting": "The handwriting was hard to read.",
-    "ai_rubric": "The student asked their own question, so the rubric was drafted by AI and hasn't been checked by a teacher."
+    "ai_rubric": "The student asked their own question, so the rubric was drafted by AI and hasn't been checked by a teacher.",
+    "ai_trap": "A hidden phrase that only an AI would write was found in the answer. The question was probably copied into an AI tool.",
+    "left_app": "The student left VivDuck 3 times (42 s in all) while answering.",
+    "slow_reply": "Took longer than the time limit on 1 follow-up question (what-if: 135 s of 105 s)."
   },
   "errors": [
     {

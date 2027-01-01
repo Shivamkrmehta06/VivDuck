@@ -6,11 +6,11 @@ One Flutter codebase for web, Android and iOS. Layouts adapt at 720px (tablet) a
 
 | Mode | How | What it does |
 |------|-----|--------------|
-| Live (default) | no flags | Debug: the local server at `http://localhost:8000` (`10.0.2.2` on the Android emulator). Web release: the server that served the page. |
+| Live (default) | no flags | Debug: the local server at `http://localhost:8000`. Web release: the server that served the page. |
 | Live, other server | `--dart-define=API_BASE_URL=https://your-server` | Calls that server. Use this for Android/iOS release builds. |
 | Mock | `--dart-define=API_BASE_URL=mock` | Bundled fixtures, no network. Used by `flutter test`. Shows a "Demo mode" pill. |
 
-On the Android emulator, the host machine is `http://10.0.2.2:8000`.
+For an Android emulator or a USB-connected device, run `adb reverse tcp:8000 tcp:8000` so that localhost on the device reaches your development server.
 
 ## Commands
 
@@ -33,8 +33,8 @@ lib/
   core/            shared: theme, models (match contracts), api (HTTP + mock), auth, duck mascot, widgets
   auth/            login / register screen
   home/            landing page
-  viva/            submission form + turn-by-turn viva chat        (track-c)
-  report_teacher/  student report + teacher dashboard, charts      (track-d)
+  viva/            submission form + turn-by-turn viva chat
+  report_teacher/  student report + teacher dashboard, charts
 ```
 
 ## Notes

@@ -38,6 +38,9 @@ void main() {
         () => Future.delayed(const Duration(milliseconds: 200)),
       );
       await tester.pump(const Duration(milliseconds: 300));
+      // Subjects come first; the question is inside its subject.
+      await tester.tap(find.text('Algorithms').first);
+      await tester.pump(const Duration(milliseconds: 500));
       await tester.tap(find.text('Binary search').first);
       await tester.pump(const Duration(milliseconds: 500));
       expect(

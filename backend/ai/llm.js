@@ -5,6 +5,18 @@ import { GoogleGenAI } from '@google/genai';
 import { z } from 'zod';
 
 export class AiError extends Error {}
+/** The Google project behind the key has no credits or billing left (HTTP 402). */
+export class AiBillingError extends AiError {}
+/** Google rejected the API key itself. */
+export class AiKeyError extends AiError {}
+
+/** A problem only the admin can fix: retrying or another model won't help. */
+function accountError(e) {
+  const msg = String(e?.message ?? '');
+  if (e?.status === 402 || /prepayment credits|billing/i.test(msg)) return new AiBillingError(msg);
+  if (e?.status === 401 || e?.status === 403 || /API_KEY_INVALID|API key not valid/i.test(msg)) return new AiKeyError(msg);
+  return null;
+}
 
 const apiKey = process.env.LLM_API_KEY || process.env.GEMINI_API_KEY || '';
 export const MODEL = process.env.LLM_MODEL || 'gemini-flash-lite-latest';
@@ -77,6 +89,11 @@ async function generateJson({ system, prompt, schema, image, files, temperature 
       if (++invalid >= 2) break;
     } catch (e) {
       lastError = e;
+      const fatal = accountError(e);
+      if (fatal) {
+        console.error(`[ai] ${fatal instanceof AiBillingError ? 'billing' : 'API key'} problem, not retrying: ${fatal.message}`);
+        throw fatal;
+      }
       if (!busyError(e)) {
         if (++invalid >= 2) break;
       } else {

@@ -259,7 +259,7 @@
       "status": 400,
       "meaning": "Unknown or repeated question, or bad pages",
       "body": {
-        "error": "Please upload up to 10 JPEG or PNG pages (5 MB each) or a PDF (10 MB), under 15 MB in all."
+        "error": "Please upload up to 10 JPEG or PNG pages or a PDF, under 3 MB in all."
       }
     },
     {
