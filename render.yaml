@@ -10,6 +10,10 @@ services:
         sync: false
       - key: TEACHER_INVITE_CODE
         sync: false
+      - key: MAIL_USER
+        sync: false
+      - key: MAIL_APP_PASSWORD
+        sync: false
       - key: LLM_MODEL
         value: gemini-flash-lite-latest
     # The free plan has no disk, so sessions reset on each deploy or restart.

@@ -1,5 +1,6 @@
 import 'package:flutter/widgets.dart';
 
+import 'duck.dart';
 import 'pond.dart';
 
 class Pond3D extends StatelessWidget {
@@ -8,6 +9,18 @@ class Pond3D extends StatelessWidget {
 
   /// Height of the duck's box, which sets the scale of the pond around it.
   final double duckSize;
+
+  /// How far the duck may swim to either side of [duck].
+  final double roam;
+
+  /// The duck's face and reactions; see [Duck].
+  final DuckMood mood;
+  final Offset? gaze;
+  final int shakeSignal;
+  final int jumpSignal;
+
+  /// How far the duck's top is from where it rests.
+  final ValueNotifier<Offset> moved;
   final bool sun;
 
   /// Ripples dropped here also show on the 3D water.
@@ -27,6 +40,12 @@ class Pond3D extends StatelessWidget {
     super.key,
     required this.duck,
     required this.duckSize,
+    required this.roam,
+    this.mood = DuckMood.idle,
+    this.gaze,
+    this.shakeSignal = 0,
+    this.jumpSignal = 0,
+    required this.moved,
     required this.sun,
     this.ripples,
     required this.onReady,

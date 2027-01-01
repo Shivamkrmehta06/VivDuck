@@ -44,6 +44,9 @@ function sway(material, uTime) {
   return material;
 }
 
+/** Where the lily pads float: x, z. */
+export const PADS = [[-6.6, 1.2], [-5.4, 0.3], [-3.1, -3.4], [-1.6, 2.5], [-2.3, 2.9], [0.4, -4.2], [6.1, 0.2], [5.2, -1.6], [6.9, -2.3], [-7.6, -3.9], [-0.9, 1.7], [-4.6, 3.5], [8.6, 1.4], [-9.5, 0.4], [3.6, -5.6], [-5.9, -5.8]];
+
 export function makePlants(shared) {
   const rnd = seeded(11);
   const group = new THREE.Group();
@@ -121,8 +124,7 @@ export function makePlants(shared) {
     pp.setY(i, r > 0.9 ? 0.035 : 0.0);
   }
   pad.computeVertexNormals();
-  const spots = [[-6.6, 1.2], [-5.4, 0.3], [-3.1, -3.4], [-1.6, 2.5], [-2.3, 2.9], [0.4, -4.2], [6.1, 0.2], [5.2, -1.6], [6.9, -2.3], [-7.6, -3.9], [-0.9, 1.7], [-4.6, 3.5], [8.6, 1.4], [-9.5, 0.4], [3.6, -5.6], [-5.9, -5.8]];
-  const pads = spots.map(([x, z]) => ({
+  const pads = PADS.map(([x, z]) => ({
     p: [x, 0, z],
     r: [0, rnd() * 6.3, 0],
     s: Array(3).fill(0.34 + rnd() * 0.24),

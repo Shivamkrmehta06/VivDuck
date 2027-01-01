@@ -11,6 +11,8 @@ import { createEngine, AiError, AiBillingError, AiKeyError, AiNotConfigured } fr
 import { rubrics as defaultRubrics, questionOf, rubricFromDraft } from '../ai/rubrics.js';
 import { agreement, marksOf, verifyPoints, hasTrapPhrase, withIntegrity, studentReview, followUpLimit, FOLLOW_UP_GRACE_S } from '../ai/scoring.js';
 import { Store } from './store.js';
+import { makeCodes, CodeError } from './codes.js';
+import { makeMailer } from './mail.js';
 import {
   attachUser,
   requireTeacher,
@@ -38,6 +40,7 @@ const MAX_UPLOAD_BYTES = 3 * 1024 * 1024;
 const MAX_SHEET_QUESTIONS = 10;
 const UPLOAD_PATHS = new Set(['/transcribe', '/teacher/sheets/read']);
 
+const TAKEN = 'An account with this email already exists.';
 const ERR = {
   invalid: 'request body is invalid',
   notFound: 'session not found',
@@ -112,6 +115,11 @@ const Register = z.object({
   invite_code: z.string().trim().max(200).nullish(),
 });
 const Login = z.object({ email: z.string().trim().min(1), password: z.string().min(1) });
+const Code = z.string().transform((s) => s.replace(/\s/g, '')).pipe(z.string().regex(/^\d{6}$/));
+const Verify = z.object({ challenge_id: z.string().min(1).max(100), code: Code });
+const Resend = z.object({ challenge_id: z.string().min(1).max(100) });
+const Forgot = z.object({ email: z.string().trim().email() });
+const Reset = Verify.extend({ new_password: z.string().min(8).max(200) });
 const ProfileUpdate = z.object({ name: z.string().trim().min(1).max(100) });
 const PasswordChange = z.object({ current_password: z.string().min(1), new_password: z.string().min(8).max(200) });
 const TeacherScore = z.object({
@@ -216,10 +224,13 @@ export function createApp({
   store = new Store(process.env.DATA_DIR || null),
   rubrics = defaultRubrics,
   publicDir = process.env.PUBLIC_DIR ?? DEFAULT_PUBLIC_DIR,
-  limits = { aiPerMinute: Number(process.env.AI_RATE_PER_MINUTE ?? 40) },
+  limits = { aiPerMinute: Number(process.env.AI_RATE_PER_MINUTE ?? 40), emailsPerMinute: 60 },
   teacherInviteCode = process.env.TEACHER_INVITE_CODE || null,
   /** Told about work that goes on after the response, so a serverless host keeps running for it. */
   background = () => {},
+  /** Sends the email codes; null when this server has no email set up. */
+  mailer = makeMailer(),
+  now = Date.now,
 } = {}) {
   const app = express();
   app.set('trust proxy', 1);
@@ -228,6 +239,9 @@ export function createApp({
   app.use(express.json({ limit: '5mb' }));
   app.use(attachUser(store));
   const aiLimit = rateLimit({ perMinute: limits.aiPerMinute });
+  // A whole class may share one address, so this is only against floods.
+  const mailLimit = rateLimit({ perMinute: limits.emailsPerMinute });
+  const codes = makeCodes({ store, mailer, background, now });
 
   const parse = (schema, body) => {
     const r = schema.safeParse(body ?? {});
@@ -391,7 +405,24 @@ export function createApp({
 
   // ── Auth ───────────────────────────────────────────────────────────────────
 
-  app.post('/auth/register', async (req, res) => {
+  const DEMO_IDS = new Set(DEMO_ACCOUNTS.map((a) => a.id));
+
+  /** Runs a route that emails or checks a code, answering a CodeError as JSON. */
+  const withCodes = (route) => async (req, res) => {
+    try {
+      await route(req, res);
+    } catch (e) {
+      if (!(e instanceof CodeError)) throw e;
+      res.status(e.status).json({ error: e.message });
+    }
+  };
+  async function signIn(res, user, status = 200) {
+    const token = newToken();
+    await store.addToken(token, user.id);
+    res.status(status).json({ token, user: publicUser(user) });
+  }
+
+  app.post('/auth/register', mailLimit, withCodes(async (req, res) => {
     const b = parse(Register, req.body);
     if (!b) return res.status(400).json({ error: ERR.invalid });
     if (b.role === 'teacher' && teacherInviteCode && b.invite_code !== teacherInviteCode) {
@@ -399,34 +430,69 @@ export function createApp({
         error: b.invite_code ? "That teacher invite code isn't right." : 'Teacher accounts need an invite code from your school admin.',
       });
     }
-    const user = await store.addUser({
-      id: newId('u', 4),
-      name: b.name,
-      email: b.email.toLowerCase(),
-      role: b.role,
-      password: hashPassword(b.password),
-    });
-    if (!user) return res.status(409).json({ error: 'An account with this email already exists.' });
-    const token = newToken();
-    await store.addToken(token, user.id);
-    res.status(201).json({ token, user: publicUser(user) });
-  });
+    const email = b.email.toLowerCase();
+    if (await store.userByEmail(email)) return res.status(409).json({ error: TAKEN });
+    // The account is made when the code comes back, so nobody can take an email that isn't theirs.
+    const pending = { name: b.name, role: b.role, password: hashPassword(b.password) };
+    res.status(202).json(await codes.start({ purpose: 'register', email, pending }));
+  }));
 
-  app.post('/auth/login', async (req, res) => {
+  app.post('/auth/login', mailLimit, withCodes(async (req, res) => {
     const b = parse(Login, req.body);
     if (!b) return res.status(400).json({ error: ERR.invalid });
     const user = await store.userByEmail(b.email);
     if (!user || !checkPassword(b.password, user.password)) {
       return res.status(401).json({ error: "That email and password don't match." });
     }
-    const token = newToken();
-    await store.addToken(token, user.id);
-    res.json({ token, user: publicUser(user) });
-  });
+    // Nobody reads the shared demo logins' email.
+    if (DEMO_IDS.has(user.id)) return signIn(res, user);
+    res.status(202).json(await codes.start({ purpose: 'login', email: user.email, user_id: user.id }));
+  }));
+
+  // ── Email codes (contract 12) ──────────────────────────────────────────────
+
+  app.post('/auth/verify', withCodes(async (req, res) => {
+    const b = parse(Verify, req.body);
+    if (!b) return res.status(400).json({ error: 'The code has 6 digits.' });
+    const c = await codes.finish(b.challenge_id, b.code, ['register', 'login']);
+    if (c.purpose === 'login') {
+      const user = await store.userByEmail(c.email);
+      if (!user) return res.status(410).json({ error: 'That account no longer exists.' });
+      return signIn(res, user);
+    }
+    const user = await store.addUser({ id: newId('u', 4), email: c.email, ...c.pending });
+    if (!user) return res.status(409).json({ error: TAKEN });
+    return signIn(res, user, 201);
+  }));
+
+  app.post('/auth/resend', mailLimit, withCodes(async (req, res) => {
+    const b = parse(Resend, req.body);
+    if (!b) return res.status(400).json({ error: ERR.invalid });
+    res.status(202).json(await codes.resend(b.challenge_id));
+  }));
+
+  /** Answers the same whether or not there is such an account. */
+  app.post('/auth/forgot', mailLimit, withCodes(async (req, res) => {
+    const b = parse(Forgot, req.body);
+    if (!b) return res.status(400).json({ error: 'Please enter your email.' });
+    const email = b.email.toLowerCase();
+    const user = await store.userByEmail(email);
+    const decoy = !user || DEMO_IDS.has(user.id);
+    res.status(202).json(await codes.start({ purpose: 'reset', email, user_id: user?.id, decoy, quiet: true }));
+  }));
+
+  app.post('/auth/reset', withCodes(async (req, res) => {
+    const b = parse(Reset, req.body);
+    if (!b) return res.status(400).json({ error: 'Enter the 6-digit code and a new password of at least 8 characters.' });
+    const c = await codes.finish(b.challenge_id, b.code, ['reset']);
+    const user = await store.patchUser(c.user_id, { password: hashPassword(b.new_password) });
+    if (!user) return res.status(410).json({ error: 'That account no longer exists.' });
+    await store.dropTokens(user.id);
+    return signIn(res, user);
+  }));
 
   // ── Profile (contract 11) ──────────────────────────────────────────────────
 
-  const DEMO_IDS = new Set(DEMO_ACCOUNTS.map((a) => a.id));
   /** Demo logins are shared with judges, so nobody can lock the others out. */
   function editableUser(req, res) {
     if (!req.user) {

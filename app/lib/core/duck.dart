@@ -174,6 +174,28 @@ class _DuckState extends State<Duck> with TickerProviderStateMixin {
   }
 }
 
+/// The logo's duck, [width] wide, for scenery. [bob] (-1 to 1) nods it and
+/// [blink] (0 to 1) closes its eyes.
+void paintLogoDuck(
+  Canvas canvas,
+  double width, {
+  required bool dark,
+  double bob = 0,
+  double blink = 0,
+}) => _DuckPainter(
+  bob: bob,
+  phase: 0,
+  blink: blink,
+  jump: 0,
+  jumpHeight: 0,
+  shake: 0,
+  quack: 0,
+  gaze: Offset.zero,
+  mood: DuckMood.idle,
+  dark: dark,
+  ripples: false,
+).paint(canvas, Size.square(width));
+
 class _DuckPainter extends CustomPainter {
   final double bob, phase, blink, jump, jumpHeight, shake, quack;
   final Offset gaze;

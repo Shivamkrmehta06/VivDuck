@@ -58,20 +58,30 @@ One Docker image builds the web app and serves it with the API on one port.
 
 ```bash
 docker build -t vivduck .
-docker run -p 8000:8000 -e LLM_API_KEY=your-key -v vivduck-data:/data vivduck
+docker run -p 8000:8000 -e LLM_API_KEY=your-key -e MAIL_USER=you@gmail.com -e MAIL_APP_PASSWORD=your-app-password -v vivduck-data:/data vivduck
 ```
 
 **Vercel:** import the repo in Vercel; `vercel.json` sets up the build, the web app and the API (one function, `backend/server/vercel.js`). Then, in the project:
 
 1. Storage: add a Postgres database (Neon) and connect it, which sets `DATABASE_URL`.
-2. Settings > Environment Variables: add `LLM_API_KEY` and `TEACHER_INVITE_CODE`.
+2. Settings > Environment Variables: add `LLM_API_KEY`, `TEACHER_INVITE_CODE`, `MAIL_USER` and `MAIL_APP_PASSWORD` (see Email codes).
 3. Redeploy, then open `/health`. It should show `"ai":"gemini"` and `"store":"postgres"`.
 
 Vercel refuses requests over 4.5 MB, which is why one upload is limited to 3 MB.
 
-**Render:** push to GitHub, then New > Blueprint and pick the repo. `render.yaml` sets everything up; paste your Gemini key and pick a teacher invite code when asked. The same image runs on Google Cloud Run, Fly.io or Railway; set `LLM_API_KEY`, and mount a volume at `/data` if you want sessions to survive restarts.
+**Render:** push to GitHub, then New > Blueprint and pick the repo. `render.yaml` sets everything up; paste your Gemini key and Gmail settings and pick a teacher invite code when asked. The same image runs on Google Cloud Run, Fly.io or Railway; set `LLM_API_KEY`, and mount a volume at `/data` if you want sessions to survive restarts.
 
 **Android:** `cd app && flutter build apk --dart-define=API_BASE_URL=https://your-deployment-url`.
+
+### Email codes
+
+Signing up, logging in and resetting a password each need a 6-digit code sent by email. Gmail sends them, about 500 a day:
+
+1. Use a Gmail account made for VivDuck and turn on 2-Step Verification.
+2. Create an app password at https://myaccount.google.com/apppasswords.
+3. Set `MAIL_USER` to the address and `MAIL_APP_PASSWORD` to the app password.
+
+Without them, a local server prints each code in its terminal, and a deployed one refuses signups and logins.
 
 ### Settings
 
@@ -79,6 +89,7 @@ Vercel refuses requests over 4.5 MB, which is why one upload is limited to 3 MB.
 |----------|---------|-|
 | `LLM_API_KEY` | (empty) | Gemini API key. Required for grading. `GEMINI_API_KEY` also works. |
 | `TEACHER_INVITE_CODE` | (empty) | When set, registering as a teacher needs this code. Students never do. Empty means anyone can register as a teacher. |
+| `MAIL_USER`, `MAIL_APP_PASSWORD` | (empty) | Gmail address and app password that send the sign-in codes. Required on a deployed server. |
 | `LLM_MODEL` | `gemini-flash-lite-latest` | Any Gemini model with structured output. The lite model has the most free-tier headroom. |
 | `LLM_FALLBACK_MODELS` | `gemini-3.5-flash-lite,gemini-flash-latest` | Tried in turn when a model is busy (503) or out of quota (429). |
 | `DATABASE_URL` | (empty) | Postgres address. When set, everything is saved there instead of `DATA_DIR`. Required on Vercel. `POSTGRES_URL` also works. |

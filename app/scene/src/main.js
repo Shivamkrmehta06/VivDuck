@@ -2,9 +2,9 @@
 // calls mount (see lib/core/pond3d_web.dart).
 import * as THREE from 'three';
 
-import { makeFish } from './fish.js';
+import { makeDuck } from './duck.js';
 import { makeParticles } from './particles.js';
-import { makePlants } from './plants.js';
+import { makePlants, PADS } from './plants.js';
 import { Post } from './post.js';
 import { Quality } from './quality.js';
 import { makeSky } from './sky.js';
@@ -18,13 +18,15 @@ const MAX_PIXELS = 3.2e6; // a full-screen scene on a big monitor draws a little
 
 /**
  * Starts the scene in [host] and returns its controls.
- *   layout   { duckX, waterY, duckH } in CSS pixels from the host's top left
+ *   layout   { duckX, waterY, duckH, roam } in CSS pixels from the host's top
+ *            left; roam is how far the duck swims to either side of duckX
  *   sun      true for day
  *   still    draw only when something changes (reduced motion)
+ *   onMove   (dx, dy): how far the duck's top is from where it rests
  *   onReady  the first picture is on screen
  *   onFail   3D can't run here; the host is empty again
  */
-export function mount(host, { layout, sun = false, still = false, onReady = () => {}, onFail = () => {} }) {
+export function mount(host, { layout, sun = false, still = false, onMove = () => {}, onReady = () => {}, onFail = () => {} }) {
   const canvas = document.createElement('canvas');
   canvas.setAttribute('aria-hidden', 'true');
   canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none;opacity:0;transition:opacity .8s';
@@ -34,6 +36,8 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
     return null;
   }
   host.append(canvas);
+  const above = canvas.cloneNode(); // the duck, painted over the water
+  host.append(above);
   const renderer = new THREE.WebGLRenderer({ canvas, context });
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -55,7 +59,7 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
     tLight: { value: null },
     uRipples: { value: Array.from({ length: RIPPLES }, () => new THREE.Vector4(0, 0, -99, 0)) },
   };
-  const effects = { shadows: true, beams: true, bloom: true, ssr: true, refraction: true, displacement: true, emissive: true, particles: true, fish: true, plants: true };
+  const effects = { shadows: true, beams: true, bloom: true, ssr: true, refraction: true, displacement: true, emissive: true, particles: true, plants: true };
 
   // ── Scene ────────────────────────────────────────────────────────────────
   const scene = new THREE.Scene();
@@ -64,8 +68,7 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
   const sky = makeSky(shared);
   const terrain = makeTerrain();
   const plants = makePlants(shared);
-  const fish = makeFish(shared);
-  scene.add(sky, terrain, plants.group, fish.mesh);
+  scene.add(sky, terrain, plants.group);
 
   const light = new THREE.DirectionalLight('#ffffff', 1);
   light.castShadow = true;
@@ -124,14 +127,24 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
     const glow = effects.emissive ? 1 : 0;
     plants.glow.emissiveIntensity = mix(1, 0.12, k) * glow;
     for (const l of plants.lights) l.intensity = mix(3.4, 0, k) * glow;
-    fish.material.emissiveIntensity = mix(1, 0.1, k) * glow;
   }
 
   // ── Size ─────────────────────────────────────────────────────────────────
   const quality = new Quality();
   let box = { w: 0, h: 0 };
   let place = layout;
-  const duckAt = new THREE.Vector3();
+  const duck = makeDuck({
+    canvas: above,
+    makeCanvas: () => document.createElement('canvas'),
+    pads: PADS,
+    ripple: (x, z, strength) => addRipple(x, z, strength),
+    splash(x, z) {
+      addRipple(x, z, 1.3);
+      particles.splash(x, z);
+    },
+    onMove,
+    still,
+  });
   function resize() {
     const w = host.clientWidth;
     const h = host.clientHeight;
@@ -160,7 +173,7 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
     shared.uInvProj.value.copy(camera.projectionMatrixInverse);
     camera.position.set(0, EYE, DISTANCE);
     camera.updateMatrixWorld();
-    duckAt.set((place.duckX - w / 2) / unit, 0, 0);
+    duck.resize(w, h, Math.min(window.devicePixelRatio || 1, quality.level ? 1.25 : 2), place);
     // The moon or sun goes top right, clear of the top bar.
     shared.uOrb.value.copy(rayAt(w * 0.93, 112));
     lightFromSky();
@@ -180,10 +193,8 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
   }
 
   // ── Frames ───────────────────────────────────────────────────────────────
-  let pointer = null;
   let target = shared.uSun.value;
   let ripple = 0;
-  let nextWake = 1.5;
   function addRipple(x, z, strength) {
     shared.uRipples.value[ripple++ % RIPPLES].set(x, z, shared.uTime.value, strength);
   }
@@ -197,22 +208,14 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
       applySun();
       if (frames % 5 === 0 || shared.uSun.value === target) lightFromSky();
     }
-    nextWake -= dt;
-    if (nextWake < 0) {
-      nextWake = 3.2;
-      addRipple(duckAt.x, duckAt.z, 0.7);
-    }
+    if (still) duck.settle();
+    else duck.step(dt);
     const height = (x, z) => waveHeight(x, z, t);
     plants.update(t, height);
-    const cursor = pointer && waterAt(pointer.x, pointer.y);
-    const threats = [{ x: duckAt.x, z: 0, r: 1.9 }];
-    if (cursor) threats.push({ ...cursor, r: 1.6 });
-    fish.update(Math.min(dt, 1 / 30), threats);
     particles.update(dt);
 
     terrain.material.displacementScale = effects.displacement ? 1 : 0;
     light.castShadow = effects.shadows;
-    fish.mesh.visible = effects.fish;
     plants.group.visible = effects.plants;
     particles.group.visible = effects.particles;
     water.uniforms.uSsr.value = effects.ssr ? quality.settings.ssrSteps : 0;
@@ -248,6 +251,7 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
     post.beamPass.uniforms.uCamera.value.copy(camera.position);
     post.beamPass.uniforms.uCamWorld.value.copy(camera.matrixWorld);
     post.render(picture.texture, { beams: effects.beams && quality.settings.volumetric, bloom: effects.bloom });
+    duck.draw(shared.uSun.value);
     frames++;
   }
 
@@ -269,7 +273,7 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
       return;
     }
     if (frames === 1) {
-      canvas.style.opacity = '1';
+      canvas.style.opacity = above.style.opacity = '1';
       onReady();
     }
     if (still) return;
@@ -335,6 +339,7 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
     renderer.dispose();
     renderer.forceContextLoss();
     canvas.remove();
+    above.remove();
   }
   function fail(why) {
     console.warn('3D pond off:', why);
@@ -360,10 +365,26 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
     },
     /** The cursor in the host's CSS pixels, or null when it left. */
     setPointer(x, y) {
-      pointer = x == null ? null : { x, y };
+      duck.setPointer(x, y);
     },
-    /** A click; makes a splash if it is on the water. */
+    /** See DuckMood in app/lib/core/duck.dart. */
+    setMood(mood) {
+      duck.setMood(mood);
+      wake();
+    },
+    /** Where the duck looks, each axis -1 to 1; null for wherever it likes. */
+    setGaze(x, y) {
+      duck.setGaze(x, y);
+      wake();
+    },
+    shakeHead: duck.shakeHead,
+    leap: () => duck.leap(false),
+    /** A click: the duck leaps and quacks, or the water splashes. */
     splash(x, y) {
+      if (duck.hit(x, y)) {
+        duck.leap(true);
+        return;
+      }
       const at = still ? null : waterAt(x, y);
       if (!at) return;
       addRipple(at.x, at.z, 1.5);
@@ -388,7 +409,7 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
     return null;
   }
   if (new URLSearchParams(location.search).get('scene') === 'debug' && ['localhost', '127.0.0.1'].includes(location.hostname)) {
-    window.pond = { ...api, effects, applySun, quality, renderer, draw, fish, shared, get frames() { return frames; }, get running() { return !!request; } };
+    window.pond = { ...api, effects, applySun, quality, renderer, draw, duck, shared, get frames() { return frames; }, get running() { return !!request; } };
   }
   return api;
 }

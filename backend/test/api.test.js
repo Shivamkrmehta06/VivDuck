@@ -83,16 +83,16 @@ test('bad input and unknown sessions', async () => {
 });
 
 test('register, duplicate email and wrong password', async () => {
-  const { call, close } = await boot();
+  const { call, withCode, close } = await boot();
   try {
     const body = { name: 'Bo', email: 'Bo@Example.com', password: 'longenough', role: 'teacher' };
-    const r = await call('POST', '/auth/register', body);
+    const r = await withCode('/auth/register', body);
     assert.equal(r.status, 201);
     assert.deepEqual(Object.keys(r.body.user).sort(), ['email', 'id', 'name', 'role']);
     assert.equal((await call('POST', '/auth/register', { ...body, email: 'bo@example.com' })).status, 409);
     assert.equal((await call('POST', '/auth/register', { ...body, email: 'x@y.z', password: 'short' })).status, 400);
     assert.equal((await call('POST', '/auth/login', { email: 'bo@example.com', password: 'wrong-one' })).status, 401);
-    assert.equal((await call('POST', '/auth/login', { email: 'bo@example.com', password: 'longenough' })).status, 200);
+    assert.equal((await withCode('/auth/login', { email: 'bo@example.com', password: 'longenough' })).status, 200);
   } finally {
     await close();
   }
@@ -356,11 +356,11 @@ test('with no model and no offline flag, grading is refused rather than faked', 
 });
 
 test('a signed-in user can edit their name and change their password (contract 11)', async () => {
-  const { call, close } = await boot();
+  const { call, withCode, close } = await boot();
   try {
-    const reg = await call('POST', '/auth/register', { name: 'Riya', email: 'riya@example.com', password: 'first-pass', role: 'student' });
+    const reg = await withCode('/auth/register', { name: 'Riya', email: 'riya@example.com', password: 'first-pass', role: 'student' });
     const token = reg.body.token;
-    const other = (await call('POST', '/auth/login', { email: 'riya@example.com', password: 'first-pass' })).body.token;
+    const other = (await withCode('/auth/login', { email: 'riya@example.com', password: 'first-pass' })).body.token;
 
     assert.equal((await call('GET', '/auth/me')).status, 401);
     assert.equal((await call('GET', '/auth/me', undefined, token)).body.user.name, 'Riya');
@@ -375,7 +375,7 @@ test('a signed-in user can edit their name and change their password (contract 1
     assert.equal((await call('GET', '/auth/me', undefined, token)).status, 200, 'this device stays signed in');
     assert.equal((await call('GET', '/auth/me', undefined, other)).status, 401, 'other devices are signed out');
     assert.equal((await call('POST', '/auth/login', { email: 'riya@example.com', password: 'first-pass' })).status, 401);
-    assert.equal((await call('POST', '/auth/login', { email: 'riya@example.com', password: 'second-pass' })).status, 200);
+    assert.equal((await withCode('/auth/login', { email: 'riya@example.com', password: 'second-pass' })).status, 200);
 
     const demo = (await call('POST', '/auth/login', { email: 'student@vivduck.test', password: 'quack-quack-1' })).body.token;
     assert.equal((await call('PATCH', '/auth/me', { name: 'Hacked' }, demo)).status, 403);
@@ -386,14 +386,14 @@ test('a signed-in user can edit their name and change their password (contract 1
 });
 
 test('teacher accounts need the invite code when one is set', async () => {
-  const { call, close } = await boot({ teacherInviteCode: 'pond-42' });
+  const { call, withCode, close } = await boot({ teacherInviteCode: 'pond-42' });
   try {
     const base = { name: 'T', email: 't@example.com', password: 'longenough', role: 'teacher' };
     assert.equal((await call('POST', '/auth/register', base)).status, 403);
     assert.equal((await call('POST', '/auth/register', { ...base, invite_code: 'wrong' })).status, 403);
-    assert.equal((await call('POST', '/auth/register', { ...base, invite_code: 'pond-42' })).status, 201);
+    assert.equal((await withCode('/auth/register', { ...base, invite_code: 'pond-42' })).status, 201);
     const student = { name: 'S', email: 's@example.com', password: 'longenough', role: 'student' };
-    assert.equal((await call('POST', '/auth/register', student)).status, 201, 'students never need a code');
+    assert.equal((await withCode('/auth/register', student)).status, 201, 'students never need a code');
   } finally {
     await close();
   }

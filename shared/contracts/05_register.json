@@ -8,18 +8,12 @@
     "password": "at-least-8-chars",
     "role": "student"
   },
-  "response": {
-    "token": "tok_3f9a1c",
-    "user": {
-      "id": "u_a1b2",
-      "name": "Alice Nguyen",
-      "email": "alice@example.com",
-      "role": "student"
-    }
-  },
-  "notes": "role is \"student\" or \"teacher\". password must be at least 8 characters. Send the token on later requests as: Authorization: Bearer <token>.",
+  "status": 202,
+  "response": { "challenge_id": "c_5hJ2kQ", "email": "alice@example.com" },
+  "notes": "role is \"student\" or \"teacher\". password must be at least 8 characters. A 6-digit code is emailed; the account is created, and a token returned, by POST /auth/verify (contract 12).",
   "errors": [
     { "status": 400, "meaning": "Bad input — missing or invalid field", "body": { "error": "request body is invalid" } },
-    { "status": 409, "meaning": "Email already registered", "body": { "error": "An account with this email already exists." } }
+    { "status": 409, "meaning": "Email already registered", "body": { "error": "An account with this email already exists." } },
+    { "status": 503, "meaning": "No email set up on this server (contract 12 lists the other email errors)", "body": { "error": "This server can't send emails yet, so nobody can sign in. Ask the admin to set up email." } }
   ]
 }

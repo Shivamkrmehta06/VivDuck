@@ -17,8 +17,18 @@ void main() {
   test('auth contracts parse', () {
     final me = _contract('11_profile')['update']['response']['user'];
     expect(AppUser.fromJson(me as Map<String, dynamic>).initials, 'RS');
-    for (final name in ['05_register', '06_login']) {
-      final r = AuthResult.fromJson(_contract(name)['response']);
+    final codes = _contract('12_email_codes');
+    for (final asked in [
+      _contract('05_register'),
+      _contract('06_login'),
+      codes['resend'],
+      codes['forgot'],
+    ]) {
+      final step = AuthStep.fromJson(asked['response']);
+      expect((step as PendingCode).id, isNotEmpty);
+    }
+    for (final name in ['verify', 'reset']) {
+      final r = AuthStep.fromJson(codes[name]['response']) as AuthResult;
       expect(r.user.role, UserRole.student);
       expect(r.token, isNotEmpty);
     }

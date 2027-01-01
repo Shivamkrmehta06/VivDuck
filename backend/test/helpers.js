@@ -11,11 +11,14 @@ export async function newStore(kind = process.env.TEST_STORE) {
 }
 
 /** Boots the app on a free port. llm = null uses the offline grader. */
-export async function boot({ llm = null, seed = { samples: true, demoAccounts: true }, teacherInviteCode = null, store = null } = {}) {
+export async function boot({ llm = null, seed = { samples: true, demoAccounts: true }, teacherInviteCode = null, store = null, mailer, now } = {}) {
   const own = !store;
   store ??= await newStore();
   await seedStore(store, seed);
-  const app = createApp({ engine: createEngine({ llm, offline: true }), store, publicDir: null, limits: { aiPerMinute: 1000 }, teacherInviteCode });
+  /** Every email sent: { to, code, purpose }. */
+  const mails = [];
+  if (mailer === undefined) mailer = { secret: 'test', send: async (m) => void mails.push(m) };
+  const app = createApp({ engine: createEngine({ llm, offline: true }), store, publicDir: null, limits: { aiPerMinute: 1000, emailsPerMinute: 1000 }, teacherInviteCode, mailer, now });
   const server = await new Promise((resolve) => {
     const s = app.listen(0, () => resolve(s));
   });
@@ -32,7 +35,13 @@ export async function boot({ llm = null, seed = { samples: true, demoAccounts: t
     await new Promise((r) => server.close(r));
     if (own) await store.close();
   };
-  return { store, call, close };
+  /** Registers or logs in, then enters the emailed code. */
+  const withCode = async (path, body) => {
+    const asked = await call('POST', path, body);
+    if (asked.status !== 202) return asked;
+    return call('POST', '/auth/verify', { challenge_id: asked.body.challenge_id, code: mails.at(-1).code });
+  };
+  return { store, call, withCode, mails, close };
 }
 
 export const ANSWER =

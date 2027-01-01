@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'duck.dart';
 import 'pond.dart';
 import 'pond3d.dart';
 import 'theme.dart';
@@ -7,16 +8,26 @@ import 'widgets.dart';
 
 /// A pond behind a page whose duck floats on it. On wide browser windows the
 /// 3D pond replaces the drawn one once it runs; until then, and if it can't,
-/// the drawn pond stays. The duck itself is always the page's own.
+/// the drawn pond and the page's own duck stay. The 3D pond brings a duck that
+/// swims, so wrap the page's own in [PondDuckSpot].
 class PondStage extends StatefulWidget {
   /// Water depth in pixels, or as a share of the height.
   final double? waterHeight;
   final double waterLevel;
   final PondController controller;
 
-  /// On the page's duck, so the 3D water, its fish and its wake fit around it.
+  /// On the page's duck, so the swimming one starts from the same place.
   final GlobalKey duckKey;
   final double duckSize;
+
+  /// How far the swimming duck may go to either side.
+  final double roam;
+
+  /// The swimming duck's face and reactions; see [Duck].
+  final DuckMood mood;
+  final Offset? gaze;
+  final int shakeSignal;
+  final int jumpSignal;
 
   /// Show [controller]'s ripples on the 3D water too.
   final bool ripples;
@@ -34,6 +45,11 @@ class PondStage extends StatefulWidget {
     required this.controller,
     required this.duckKey,
     required this.duckSize,
+    required this.roam,
+    this.mood = DuckMood.idle,
+    this.gaze,
+    this.shakeSignal = 0,
+    this.jumpSignal = 0,
     this.ripples = false,
     required this.scrim,
     required this.builder,
@@ -47,6 +63,7 @@ class _PondStageState extends State<PondStage> {
   final _stageKey = GlobalKey();
   final _pointer = ValueNotifier<Offset?>(null);
   final _tap = ValueNotifier<Offset?>(null);
+  final _moved = ValueNotifier(Offset.zero);
 
   /// Where the duck floats. Null until laid out.
   Offset? _duck;
@@ -58,6 +75,7 @@ class _PondStageState extends State<PondStage> {
   void dispose() {
     _pointer.dispose();
     _tap.dispose();
+    _moved.dispose();
     super.dispose();
   }
 
@@ -82,7 +100,10 @@ class _PondStageState extends State<PondStage> {
       _covered = false;
       _failed = !ready;
     });
-    if (!ready) return;
+    if (!ready) {
+      _moved.value = Offset.zero;
+      return;
+    }
     Future.delayed(const Duration(seconds: 1), () {
       if (mounted && _ready) setState(() => _covered = true);
     });
@@ -112,6 +133,12 @@ class _PondStageState extends State<PondStage> {
             child: Pond3D(
               duck: _duck!,
               duckSize: widget.duckSize,
+              roam: widget.roam,
+              mood: widget.mood,
+              gaze: widget.gaze,
+              shakeSignal: widget.shakeSignal,
+              jumpSignal: widget.jumpSignal,
+              moved: _moved,
               sun: !context.isDark,
               onReady: _on3D,
               pointer: _pointer,
@@ -129,7 +156,13 @@ class _PondStageState extends State<PondStage> {
           ),
         KeyedSubtree(
           key: const ValueKey('page'),
-          child: widget.builder(context, _ready),
+          child: _SwimmingDuck(
+            shown: _ready,
+            moved: _moved,
+            child: Builder(
+              builder: (context) => widget.builder(context, _ready),
+            ),
+          ),
         ),
       ],
     );
@@ -142,6 +175,61 @@ class _PondStageState extends State<PondStage> {
         onPointerDown: (e) => _tap.value = e.localPosition,
         child: stack,
       ),
+    );
+  }
+}
+
+/// Tells the page below about the 3D pond's duck.
+class _SwimmingDuck extends InheritedWidget {
+  final bool shown;
+  final ValueNotifier<Offset> moved;
+  const _SwimmingDuck({
+    required this.shown,
+    required this.moved,
+    required super.child,
+  });
+
+  static _SwimmingDuck? of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_SwimmingDuck>();
+
+  @override
+  bool updateShouldNotify(_SwimmingDuck old) => shown != old.shown;
+}
+
+/// Holds the page's own duck. It keeps its place, unseen, while the 3D pond
+/// shows the swimming one.
+class PondDuckSpot extends StatelessWidget {
+  final Widget child;
+  const PondDuckSpot({super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    final away = _SwimmingDuck.of(context)?.shown ?? false;
+    return IgnorePointer(
+      ignoring: away,
+      child: AnimatedOpacity(
+        opacity: away ? 0 : 1,
+        duration: const Duration(milliseconds: 600),
+        child: TickerMode(enabled: !away, child: child),
+      ),
+    );
+  }
+}
+
+/// Moves its child, such as a speech bubble, along with the swimming duck.
+class WithPondDuck extends StatelessWidget {
+  final Widget child;
+  const WithPondDuck({super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    final duck = _SwimmingDuck.of(context);
+    if (duck == null) return child;
+    return ValueListenableBuilder(
+      valueListenable: duck.moved,
+      builder: (_, offset, child) =>
+          Transform.translate(offset: offset, child: child),
+      child: child,
     );
   }
 }
