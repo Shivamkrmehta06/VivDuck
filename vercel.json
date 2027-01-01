@@ -1,6 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
+  "regions": ["sin1"],
   "installCommand": "npm ci --prefix backend --omit=dev",
   "buildCommand": "bash scripts/vercel-build.sh",
   "outputDirectory": "app/build/web",
