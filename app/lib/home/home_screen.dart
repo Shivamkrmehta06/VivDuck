@@ -47,6 +47,8 @@ class HomeScreen extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   SizedBox(height: phone ? 32 : 56),
+                  const Reveal(child: _About()),
+                  SizedBox(height: phone ? 56 : 96),
                   const Reveal(
                     child: _SectionHeader(
                       eyebrow: "Who it's for",
@@ -68,6 +70,15 @@ class HomeScreen extends StatelessWidget {
                   ),
                   const SizedBox(height: 28),
                   const _HowItWorks(),
+                  SizedBox(height: phone ? 56 : 96),
+                  const Reveal(
+                    child: _SectionHeader(
+                      eyebrow: 'Fair by design',
+                      title: 'Why you can trust the marks',
+                    ),
+                  ),
+                  const SizedBox(height: 28),
+                  const _TrustPoints(),
                   SizedBox(height: phone ? 56 : 96),
                   const _Footer(),
                 ],
@@ -283,29 +294,18 @@ class _HeroDuck extends StatefulWidget {
 }
 
 class _HeroDuckState extends State<_HeroDuck> {
-  static const _lines = [
-    (
-      'So… what does your loop do when the target is missing?',
-      DuckMood.curious,
-    ),
-    ('Hmm, let me think about that answer.', DuckMood.thinking),
-    ('What if the list were not sorted?', DuckMood.playful),
-    ('Clear explanation. Well reasoned.', DuckMood.happy),
-  ];
-  int _i = 0;
   bool _alive = true;
 
   @override
   void initState() {
     super.initState();
-    _cycle();
+    _ripple();
   }
 
-  Future<void> _cycle() async {
+  Future<void> _ripple() async {
     while (_alive) {
       await Future.delayed(const Duration(milliseconds: 3200));
       if (!_alive || !mounted) return;
-      setState(() => _i = (_i + 1) % _lines.length);
       widget.pond.ripple(widget.x, strength: 0.9);
     }
   }
@@ -318,35 +318,18 @@ class _HeroDuckState extends State<_HeroDuck> {
 
   @override
   Widget build(BuildContext context) {
-    final (line, mood) = _lines[_i];
-    final size = widget.size;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        SizedBox(
+        const SizedBox(
           height: 84,
-          child: AnimatedSwitcher(
-            duration: const Duration(milliseconds: 500),
-            // Old line leaves in the first half, new line arrives in the
-            // second, so the two texts never sit on top of each other.
-            switchInCurve: const Interval(0.5, 1, curve: Curves.easeOut),
-            switchOutCurve: const Interval(0.5, 1, curve: Curves.easeIn),
-            layoutBuilder: (current, previous) => Stack(
-              alignment: Alignment.bottomCenter,
-              children: [...previous, ?current],
-            ),
-            transitionBuilder: (c, a) => FadeTransition(
-              opacity: a,
-              child: ScaleTransition(
-                scale: Tween(begin: 0.9, end: 1.0).animate(a),
-                child: c,
-              ),
-            ),
-            child: _SpeechBubble(key: ValueKey(_i), text: line),
+          child: Align(
+            alignment: Alignment.bottomCenter,
+            child: _SpeechBubble(text: 'What if the list were not sorted?'),
           ),
         ),
         const SizedBox(height: 4),
-        Duck(size: size, mood: mood),
+        Duck(size: widget.size, mood: DuckMood.playful),
       ],
     );
   }
@@ -354,7 +337,7 @@ class _HeroDuckState extends State<_HeroDuck> {
 
 class _SpeechBubble extends StatelessWidget {
   final String text;
-  const _SpeechBubble({super.key, required this.text});
+  const _SpeechBubble({required this.text});
 
   @override
   Widget build(BuildContext context) {
@@ -394,7 +377,8 @@ class _RoleCards extends StatelessWidget {
         icon: Icons.record_voice_over_rounded,
         color: VD.orange,
         title: 'For students',
-        body: 'Type or photograph your answer and see why you got every mark.',
+        body:
+            'Pick a question or bring your own. Type or photograph your answer, see why you got every mark, and what to review next.',
         cta: 'Answer a question',
         onTap: () => openGated(context, page: const SubmitScreen()),
       ),
@@ -403,7 +387,7 @@ class _RoleCards extends StatelessWidget {
         color: VD.teal,
         title: 'For teachers',
         body:
-            'Every score with comments, a review queue for unsure grades, and how often VivDuck agrees with you.',
+            'Set your own questions, grade whole answer sheets, review the unsure grades, and see what the class finds hardest.',
         cta: 'Open dashboard',
         onTap: () => openGated(
           context,
@@ -593,6 +577,115 @@ class _SectionHeader extends StatelessWidget {
   }
 }
 
+/// What VivDuck is, in a few sentences.
+class _About extends StatelessWidget {
+  const _About();
+
+  @override
+  Widget build(BuildContext context) {
+    final style = context.text.titleMedium?.copyWith(
+      color: context.inkSoft,
+      fontWeight: FontWeight.w500,
+      height: 1.6,
+    );
+    const header = _SectionHeader(
+      eyebrow: 'What is VivDuck',
+      title: 'An examiner that asks if you really understand',
+      color: VD.teal,
+    );
+    final body = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'Written answers take a long time to mark, and a good-looking answer '
+          "doesn't prove the student understood it. VivDuck helps with both.",
+          style: style,
+        ),
+        const SizedBox(height: 16),
+        Text(
+          'It marks the answer point by point against a rubric. Then it holds '
+          'a short viva, an oral-exam style chat, where a rubber duck asks '
+          'about what the student wrote. It works for any subject with '
+          'answers in sentences, from computer science to history.',
+          style: style,
+        ),
+      ],
+    );
+    if (context.isPhone) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [header, const SizedBox(height: 20), body],
+      );
+    }
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Expanded(flex: 5, child: header),
+        const SizedBox(width: 48),
+        Expanded(flex: 6, child: body),
+      ],
+    );
+  }
+}
+
+/// How grading works behind the scenes (see backend/ai/scoring.js).
+class _TrustPoints extends StatelessWidget {
+  const _TrustPoints();
+
+  static const _points = [
+    (
+      Icons.format_quote_rounded,
+      'Every mark needs proof',
+      "Each mark quotes the student's own words. If the quote isn't really in the answer, it earns nothing.",
+      VD.orange,
+    ),
+    (
+      Icons.calculate_outlined,
+      'AI never picks the score',
+      'AI labels each rubric point solid, partial or missing. Fixed rules turn those labels into marks.',
+      VD.yellow,
+    ),
+    (
+      Icons.compare_arrows_rounded,
+      'Graded twice',
+      "Every answer is graded two times. When the two grades don't agree, a teacher is asked to check.",
+      VD.teal,
+    ),
+    (
+      Icons.school_outlined,
+      'Teachers have the last word',
+      'Pasted answers and unclear handwriting are flagged too, and a teacher can record their own score.',
+      VD.orange,
+    ),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final items = [
+      for (final (i, p) in _points.indexed)
+        Reveal(
+          delay: Duration(milliseconds: 80 * i),
+          child: _Step(icon: p.$1, title: p.$2, body: p.$3, color: p.$4),
+        ),
+    ];
+    if (context.isPhone) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: items.expand((w) => [w, const SizedBox(height: 36)]).toList(),
+      );
+    }
+    Widget pair(int i) => Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(child: items[i]),
+        const SizedBox(width: 48),
+        Expanded(child: items[i + 1]),
+      ],
+    );
+    return Column(children: [pair(0), const SizedBox(height: 40), pair(2)]);
+  }
+}
+
 class _HowItWorks extends StatelessWidget {
   const _HowItWorks();
 
@@ -600,7 +693,7 @@ class _HowItWorks extends StatelessWidget {
     (
       Icons.edit_note_rounded,
       'Answer',
-      'Type your answer, or photograph a handwritten page.',
+      'Type your answer, photograph a handwritten page, or upload a PDF.',
       VD.orange,
     ),
     (
@@ -612,7 +705,7 @@ class _HowItWorks extends StatelessWidget {
     (
       Icons.forum_outlined,
       'Three follow-ups',
-      'The duck checks you understand what you wrote, and the score updates.',
+      'One on your weakest point, one what-if, and one false claim to catch. Good answers raise your score.',
       VD.teal,
     ),
   ];
@@ -651,12 +744,13 @@ class _HowItWorks extends StatelessWidget {
 }
 
 class _Step extends StatelessWidget {
-  final int n;
+  /// Shown as "STEP n"; null for a point that isn't one of the steps.
+  final int? n;
   final IconData icon;
   final String title, body;
   final Color color;
   const _Step({
-    required this.n,
+    this.n,
     required this.icon,
     required this.title,
     required this.body,
@@ -678,16 +772,18 @@ class _Step extends StatelessWidget {
           child: Icon(icon, size: 22, color: color),
         ),
         const SizedBox(height: 18),
-        Text(
-          'STEP $n',
-          style: TextStyle(
-            fontSize: 11,
-            letterSpacing: 1.4,
-            fontWeight: FontWeight.w600,
-            color: context.inkSoft.withValues(alpha: 0.7),
+        if (n != null) ...[
+          Text(
+            'STEP $n',
+            style: TextStyle(
+              fontSize: 11,
+              letterSpacing: 1.4,
+              fontWeight: FontWeight.w600,
+              color: context.inkSoft.withValues(alpha: 0.7),
+            ),
           ),
-        ),
-        const SizedBox(height: 6),
+          const SizedBox(height: 6),
+        ],
         Text(title, style: context.text.titleLarge),
         const SizedBox(height: 8),
         Text(
