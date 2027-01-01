@@ -1,77 +1,114 @@
 # VivDuck
 
-The AI examiner that grades your answer, then asks if you really understand it.
+**Rubric-based assessment and follow-up vivas for written answers**
 
-- Works for any question, in any subject or language:
-  - **Teachers** type a question; Gemini drafts the rubric (key points, weights, a trap claim, follow-ups); the teacher edits it and publishes it (sidebar > Questions).
-  - **Students** can pick a teacher's question, a sample, or type their own. For their own question Gemini drafts the rubric, and the answer is flagged so a teacher can check it.
-- Grades a descriptive answer (typed, a photo of handwriting, or a scanned document of up to 10 pages or a PDF) against that rubric.
-- **Whole answer sheets** (sidebar > Answer sheets): a teacher scans a student's full exam and picks the questions on it. Gemini finds and transcribes each answer, the teacher checks the text, then every answer is graded against its own rubric for a per-question and total marksheet.
-- Every mark cites the student's own words. The quote is checked in code; a quote that isn't really in the answer earns nothing.
-- Grades twice and flags the answer for a teacher when the two runs disagree, the answer was pasted, or the handwriting was hard to read.
-- Runs a short viva: a probe on the weakest point, a what-if, and a deliberately false claim the student must catch.
-- Gives the teacher a dashboard: scores, review queue, agreement with their own marks, and the concepts the class is weakest on.
+[Project walkthrough (PDF)](docs/VivDuck-How-It-Works.pdf) · [Architecture and scoring](docs/Architecture.md) · [Flutter setup](app/BUILD.md)
 
-**The AI never decides the score.** Gemini labels each rubric point solid, partial or missing, with a quote. Fixed rules in [`backend/ai/scoring.js`](backend/ai/scoring.js) verify the quotes and compute the marks.
+## Abstract
 
-## Layout
+A student can write that binary search runs in logarithmic time without being able to explain why the input must be sorted. VivDuck pairs an initial written answer with a short viva so a teacher can see both the original reasoning and what the student clarified later.
 
-| Path | What |
-|------|------|
-| `app/` | Flutter app (web, Android, iOS). See [`app/BUILD.md`](app/BUILD.md). |
-| `app/scene/` | The 3D pond behind the home, login and signup pages (Three.js). After a change, run `npm install && npm run build` there and commit `app/web/scene/pond.js`. |
-| `backend/server/` | Express API: every route in `shared/contracts/`, and serves the web build. |
-| `backend/ai/` | Gemini prompts and schemas (`index.js`), scoring rules (`scoring.js`), offline grader (`keyword.js`). |
-| `shared/contracts/` | API contracts (request, response, errors). |
-| `shared/rubrics/` | The three hand-checked sample rubrics. Teacher and student questions are stored with their rubric in `DATA_DIR`. |
+Students type an answer or upload handwriting or a document. Gemini proposes a label and a supporting quotation for each rubric point. The server checks whether each quotation appears in the student's work and calculates the weighted score. Teachers can inspect the evidence, review uncertain cases and compare the initial score with their own marks.
 
-## Run locally
+## Problem and objectives
 
-```bash
-cd backend && npm install && cp .env.example .env   # put your Gemini key in LLM_API_KEY
-cd ../app && flutter build web --dart-define=API_BASE_URL=same-origin
-cd ../backend && npm start                           # http://localhost:8000
-```
+A single total can hide missing concepts. Reviewing every written answer and asking individual follow-up questions also takes time. VivDuck explores three ways to support that review.
 
-Grading needs `LLM_API_KEY`. Without it the server still starts, but grading and transcription answer 503 until a key is set; `GET /health` shows `"ai":"gemini"` once it's working. There is no fake grading unless you ask for it with `OFFLINE_GRADER=true` (keyword matching, for a demo with no network).
+1. Show which parts of the answer earned credit and which concepts need more work.
+2. Ask the student to explain a weak point, apply the idea to a different situation and evaluate a false claim.
+3. Give teachers a review queue, per-question reports and a class summary. Teachers can also check transcriptions of multi-question answer sheets before grading.
 
-During development, `cd app && flutter run -d chrome` talks to the local server on port 8000. Register an account in the app to get started.
+## Screens from the demo
 
-Optional demo logins, created only with `SEED_DEMO_ACCOUNTS=true`:
+| Student view | Teacher view |
+| --- | --- |
+| [![Binary search question and answer editor](docs/screenshots/student.png)](docs/screenshots/student.png) | [![Sample class summary and review queue](docs/screenshots/teacher.png)](docs/screenshots/teacher.png) |
+| Open a subject, select a question and submit an explanation. | Inspect flagged responses and compare scores with teacher marks. |
 
-| Role | Email | Password |
-|------|-------|----------|
-| Student | `student@vivduck.test` | `quack-quack-1` |
-| Teacher | `teacher@vivduck.test` | `quack-quack-1` |
+The screenshots use fictional accounts and sample answers. The agreement percentage illustrates the dashboard and does not measure the system's accuracy on real exams.
+
+## Try it without an API key
+
+Use Flutter with Dart 3.12.1 or later in the 3.x series and Chrome. The Docker build pins Flutter 3.44.1. Start in the repository root.
+
+~~~sh
+cd app
+flutter pub get
+flutter run -d chrome --dart-define=API_BASE_URL=mock
+~~~
+
+1. Choose **Demo student**. Under **Algorithms**, open **Binary search**.
+2. Explain how a sorted list lets you discard half of the search range. Submit the answer, then complete the three follow-ups.
+3. Compare the initial and final reports. Sign out and choose **Demo teacher** to inspect the sample review queue.
+
+Mock mode uses bundled examples and simulated responses. It needs no backend. For live rubric generation, handwriting transcription or a shared class database, use the server setup below.
+
+## Run the full application
+
+Use Node.js 20 or later, npm and Flutter. From the repository root, install dependencies and create a local configuration if one does not exist.
+
+~~~sh
+(cd backend && npm ci && cp -n .env.example .env)
+(cd app && flutter pub get && flutter build web --release --dart-define=API_BASE_URL=same-origin)
+~~~
+
+In `backend/.env`, set `LLM_API_KEY` for Gemini and set a private `TEACHER_INVITE_CODE` before enabling access for others. For a local keyword-grading demo, leave the model keys empty and set `OFFLINE_GRADER=true`. Without either option the server starts but grading returns HTTP 503.
+
+~~~sh
+(cd backend && npm start)
+~~~
+
+Open [the app](http://localhost:8000) and register an account. Check [the health endpoint](http://localhost:8000/health) for the active grading and storage modes. Keep secrets and student records outside version control.
+
+## Architecture
+
+| Component | Responsibility |
+| --- | --- |
+| [Flutter client](app/lib) | Answer entry, timed viva, reports and teacher dashboard |
+| [Three.js scene](app/scene) | Interactive web pond with a Flutter fallback |
+| [Express API](backend/server) | Authentication, sessions, answer sheets and storage |
+| [Grading engine](backend/ai) | Model calls, evidence checks, scoring and offline grading |
+| [Shared contracts](shared/contracts) and [rubrics](shared/rubrics) | Request and response examples and weighted sample questions |
+
+See the [data flow and worked scoring example](docs/Architecture.md) for a step-by-step explanation.
 
 ## Tests
 
-```bash
-cd backend && npm test
-cd app && flutter test --dart-define=API_BASE_URL=mock   # app tests use bundled fixtures
-cd app/scene && npm test
-```
+Run each command from the repository root. The backend suite includes an embedded PostgreSQL test run. The mock tests do not require Gemini credentials.
 
-## Deploy
+~~~sh
+(cd backend && npm ci && npm test)
+(cd app && flutter pub get && flutter analyze && flutter test --dart-define=API_BASE_URL=mock)
+(cd app/scene && npm ci && npm test)
+~~~
 
-One Docker image builds the web app and serves it with the API on one port.
+## Limitations and future work
 
 ```bash
 docker build -t vivduck .
 docker run -p 8000:8000 -e LLM_API_KEY=your-key -e MAIL_USER=you@gmail.com -e MAIL_APP_PASSWORD=your-app-password -v vivduck-data:/data vivduck
 ```
+- Evidence checks verify that a quotation exists. A model can still misinterpret its meaning. Teachers should check the rubric, transcription and flagged responses.
+- Timing, copied text and app-switching signals need context. They cannot establish misconduct on their own.
+- Uploads are limited to 3 MB per request. Use fictional or approved, de-identified data for demonstrations.
+- Future evaluation should compare results with independent teacher ratings across subjects and languages, measure transcription errors and examine false positives in review flags.
 
-**Vercel:** import the repo in Vercel; `vercel.json` sets up the build, the web app and the API (one function, `backend/server/vercel.js`). Then, in the project:
+## Deployment
 
 1. Storage: add a Postgres database (Neon) and connect it, which sets `DATABASE_URL`.
 2. Settings > Environment Variables: add `LLM_API_KEY`, `TEACHER_INVITE_CODE`, `MAIL_USER` and `MAIL_APP_PASSWORD` (see Email codes).
 3. Redeploy, then open `/health`. It should show `"ai":"gemini"` and `"store":"postgres"`.
+Build the Docker image from the repository root. The following example expects `LLM_API_KEY` and `TEACHER_INVITE_CODE` in your shell environment.
 
-Vercel refuses requests over 4.5 MB, which is why one upload is limited to 3 MB.
+~~~sh
+docker build -t vivduck .
+docker run -p 8000:8000 -e LLM_API_KEY -e TEACHER_INVITE_CODE -v vivduck-data:/data vivduck
+~~~
 
 **Render:** push to GitHub, then New > Blueprint and pick the repo. `render.yaml` sets everything up; paste your Gemini key and Gmail settings and pick a teacher invite code when asked. The same image runs on Google Cloud Run, Fly.io or Railway; set `LLM_API_KEY`, and mount a volume at `/data` if you want sessions to survive restarts.
+For Vercel, use [vercel.json](vercel.json) and set `DATABASE_URL` for PostgreSQL, the model key and the teacher invite code. For Render, use [render.yaml](render.yaml) and configure persistent storage if sessions must survive restarts. Leave sample sessions and demo accounts disabled on shared deployments.
 
-**Android:** `cd app && flutter build apk --dart-define=API_BASE_URL=https://your-deployment-url`.
+See [the environment template](backend/.env.example) for server settings and [the client build guide](app/BUILD.md) for Android and iOS setup.
 
 ### Email codes
 
@@ -99,3 +136,6 @@ Without them, a local server prints each code in its terminal, and a deployed on
 | `SEED_DEMO_ACCOUNTS` | `false` | `true` adds the demo logins above. |
 | `OFFLINE_GRADER` | `false` | `true` grades by keyword matching instead of Gemini. |
 | `AI_RATE_PER_MINUTE` | `40` | Per-IP limit on the AI routes. |
+## Development note
+
+AI coding tools assisted with development and documentation. The application's runtime use of Gemini is described separately in the [architecture notes](docs/Architecture.md).

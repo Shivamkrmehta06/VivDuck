@@ -2,3 +2,14 @@
 .vercel
 .env*
 !.env.example
+
+# Local tools and generated output
+/.claude/
+/.freebuff/
+/build/
+node_modules/
+.dart_tool/
+*.log
+*.jks
+*.keystore
+key.properties

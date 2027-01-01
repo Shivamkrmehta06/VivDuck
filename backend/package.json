@@ -1,15 +1,20 @@
 {
   "name": "backend",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Express API for rubric-based grading, timed viva questions and teacher review in VivDuck.",
+  "main": "server/server.js",
   "scripts": {
     "dev": "node --watch server/server.js",
     "start": "node server/server.js",
     "test": "node --test test/*.test.js && TEST_STORE=pg node --test test/api.test.js test/codes.test.js"
   },
-  "keywords": [],
-  "author": "",
+  "keywords": [
+    "assessment",
+    "viva",
+    "flutter",
+    "express"
+  ],
+  "author": "Shivam Kumar Mehta",
   "license": "ISC",
   "type": "module",
   "dependencies": {

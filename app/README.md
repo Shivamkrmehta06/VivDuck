@@ -1,17 +1,23 @@
-# vivduck
+# VivDuck client
 
-VivDuck - viva practice with a rubber duck
+The Flutter client supports web, Android and iOS. Students submit written answers and complete a short viva. Teachers review the evidence, inspect class summaries and enter their own marks.
 
-## Getting Started
+## Try the app with sample data
 
-This project is a starting point for a Flutter application.
+From the repository root, run
 
-A few resources to get you started if this is your first Flutter project:
+```sh
+cd app
+flutter pub get
+flutter run -d chrome --dart-define=API_BASE_URL=mock
+```
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+Choose the demo student to try a question or the demo teacher to see the sample dashboard. Mock mode reads bundled fixtures. It does not call Gemini or save work on the server.
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+## Development
+
+- [Build and device setup](BUILD.md) covers server addresses, supported inputs and account flows.
+- [Application architecture](../docs/Architecture.md) describes the grading and review workflow.
+- [Root README](../README.md) includes the Express API setup and the complete test commands.
+
+The web pond runs from the checked-in bundle at `web/scene/pond.js`. After editing the [Three.js source](scene/src), run `npm ci && npm test && npm run build` inside `app/scene` and commit the updated bundle with the source. The Flutter client can display a drawn pond when 3D is unavailable.
