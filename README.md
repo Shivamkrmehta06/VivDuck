@@ -19,7 +19,7 @@ The AI examiner that grades your answer, then asks if you really understand it.
 | Path | What |
 |------|------|
 | `app/` | Flutter app (web, Android, iOS). See [`app/BUILD.md`](app/BUILD.md). |
-| `app/scene/` | The 3D pond on the home page (Three.js). After a change, run `npm install && npm run build` there and commit `app/web/scene/pond.js`. |
+| `app/scene/` | The 3D pond behind the home, login and signup pages (Three.js). After a change, run `npm install && npm run build` there and commit `app/web/scene/pond.js`. |
 | `backend/server/` | Express API: every route in `shared/contracts/`, and serves the web build. |
 | `backend/ai/` | Gemini prompts and schemas (`index.js`), scoring rules (`scoring.js`), offline grader (`keyword.js`). |
 | `shared/contracts/` | API contracts (request, response, errors). |

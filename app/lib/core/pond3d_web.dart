@@ -4,6 +4,8 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:web/web.dart' as web;
 
+import 'pond.dart';
+
 extension type _Module(JSObject _) implements JSObject {
   external _Scene? mount(web.HTMLElement host, _Options options);
 }
@@ -24,6 +26,7 @@ extension type _Options._(JSObject _) implements JSObject {
 
 extension type _Scene(JSObject _) implements JSObject {
   external void setSun(bool on);
+  external void ripple(double x, double y, double strength);
   external void setLayout(_Layout layout);
   external void setPointer(double? x, double? y);
   external void splash(double x, double y);
@@ -35,6 +38,7 @@ class Pond3D extends StatefulWidget {
   final Offset duck;
   final double duckSize;
   final bool sun;
+  final PondController? ripples;
   final ValueChanged<bool> onReady;
   final ValueNotifier<Offset?> pointer;
   final ValueNotifier<Offset?> tap;
@@ -44,6 +48,7 @@ class Pond3D extends StatefulWidget {
     required this.duck,
     required this.duckSize,
     required this.sun,
+    this.ripples,
     required this.onReady,
     required this.pointer,
     required this.tap,
@@ -63,6 +68,7 @@ class _Pond3DState extends State<Pond3D> {
     super.initState();
     widget.pointer.addListener(_onPointer);
     widget.tap.addListener(_onTap);
+    widget.ripples?.addListener(_onRipple);
   }
 
   _Layout get _layout => _Layout(
@@ -112,6 +118,15 @@ class _Pond3DState extends State<Pond3D> {
     if (p != null) _scene?.splash(p.dx, p.dy);
   }
 
+  void _onRipple() {
+    final r = widget.ripples?.latest;
+    final size = context.size;
+    if (r == null || size == null) return;
+    // y runs from the duck's waterline down to the bottom edge.
+    final y = widget.duck.dy + (size.height - widget.duck.dy) * r.y;
+    _scene?.ripple(r.x * size.width, y, r.strength);
+  }
+
   @override
   void didUpdateWidget(Pond3D old) {
     super.didUpdateWidget(old);
@@ -125,6 +140,7 @@ class _Pond3DState extends State<Pond3D> {
   void dispose() {
     widget.pointer.removeListener(_onPointer);
     widget.tap.removeListener(_onTap);
+    widget.ripples?.removeListener(_onRipple);
     _scene?.dispose();
     super.dispose();
   }

@@ -20,10 +20,6 @@ void main() {
     expect(find.byType(PondBackground), findsOneWidget);
     final duck = find.byWidgetPredicate((w) => w is Duck && w.size == 280);
     expect(duck, findsOneWidget);
-    final fade = tester.widget<AnimatedOpacity>(
-      find.ancestor(of: duck, matching: find.byType(AnimatedOpacity)).first,
-    );
-    expect(fade.opacity, 1);
     expect(find.text('What if the list were not sorted?'), findsOneWidget);
     expect(tester.takeException(), isNull);
 

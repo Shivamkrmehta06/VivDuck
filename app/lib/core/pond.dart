@@ -8,9 +8,13 @@ import 'theme.dart';
 class PondController extends ChangeNotifier {
   final List<_Ripple> _ripples = [];
 
+  /// The newest ripple, for other ponds that follow this controller.
+  ({double x, double y, double strength})? latest;
+
   /// Add a ripple at [x] (0..1 across the width). Optional [y] is 0..1 within
   /// the water band (0 = surface). Defaults to the surface.
   void ripple(double x, {double y = 0, double strength = 1}) {
+    latest = (x: x, y: y, strength: strength);
     _ripples.add(_Ripple(x, y, strength, DateTime.now()));
     if (_ripples.length > 24) _ripples.removeAt(0);
     notifyListeners();

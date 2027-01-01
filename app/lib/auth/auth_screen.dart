@@ -9,6 +9,7 @@ import '../core/auth.dart';
 import '../core/duck.dart';
 import '../core/effects.dart';
 import '../core/pond.dart';
+import '../core/pond_stage.dart';
 import '../core/theme.dart';
 import '../core/widgets.dart';
 import '../shell/app_shell.dart' show shellMinWidth;
@@ -77,6 +78,7 @@ class _AuthScreenState extends State<AuthScreen> {
   final _emailFocus = FocusNode();
   final _passwordFocus = FocusNode();
   final _pond = PondController();
+  final _duckKey = GlobalKey();
   final _confetti = ConfettiController();
   final _rand = math.Random();
 
@@ -282,9 +284,10 @@ class _AuthScreenState extends State<AuthScreen> {
   @override
   Widget build(BuildContext context) {
     final wide = context.width >= 960;
-    final card = Shake(
+    Widget card({bool in3D = false}) => Shake(
       signal: _shake,
       child: _GlassCard(
+        solid: in3D,
         child: _FormBody(
           formKey: _form,
           autovalidate: _attempted,
@@ -313,32 +316,54 @@ class _AuthScreenState extends State<AuthScreen> {
       ),
     );
 
-    final duck = Duck(
+    Widget duck({bool in3D = false}) => Duck(
       size: wide ? 300 : 150,
       mood: _mood,
       gaze: _gaze(wide),
       shakeSignal: _shake,
       jumpSignal: _jump,
-      ripples: !wide,
+      ripples: !wide || in3D,
     );
 
     return Scaffold(
       body: Confetti(
         controller: _confetti,
-        child: PondBackground(
-          waterLevel: wide ? 0.3 : 0.16,
-          controller: _pond,
-          child: SafeArea(
-            child: wide
-                ? _WideLayout(
+        child: wide
+            ? PondStage(
+                waterLevel: 0.3,
+                controller: _pond,
+                duckKey: _duckKey,
+                duckSize: 300,
+                ripples: true,
+                scrim: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  stops: const [0, 0.25, 0.45],
+                  colors: [
+                    context.bg.withValues(alpha: 0.6),
+                    context.bg.withValues(alpha: 0.45),
+                    context.bg.withValues(alpha: 0),
+                  ],
+                ),
+                builder: (context, in3D) => SafeArea(
+                  child: _WideLayout(
                     register: _register,
                     line: _line,
-                    duck: duck,
-                    card: card,
-                  )
-                : _NarrowLayout(line: _line, duck: duck, card: card),
-          ),
-        ),
+                    duck: KeyedSubtree(
+                      key: _duckKey,
+                      child: duck(in3D: in3D),
+                    ),
+                    card: card(in3D: in3D),
+                  ),
+                ),
+              )
+            : PondBackground(
+                waterLevel: 0.16,
+                controller: _pond,
+                child: SafeArea(
+                  child: _NarrowLayout(line: _line, duck: duck(), card: card()),
+                ),
+              ),
       ),
     );
   }
@@ -509,7 +534,10 @@ class _NarrowLayout extends StatelessWidget {
 /// Frosted glass panel that lets the pond show through.
 class _GlassCard extends StatelessWidget {
   final Widget child;
-  const _GlassCard({required this.child});
+
+  /// More solid over the 3D pond, which the blur can't reach.
+  final bool solid;
+  const _GlassCard({required this.child, this.solid = false});
 
   @override
   Widget build(BuildContext context) {
@@ -536,7 +564,7 @@ class _GlassCard extends StatelessWidget {
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(28),
               color: (dark ? VD.darkSurface : Colors.white).withValues(
-                alpha: dark ? 0.72 : 0.78,
+                alpha: solid ? 0.9 : (dark ? 0.72 : 0.78),
               ),
               border: Border.all(
                 color: Colors.white.withValues(alpha: dark ? 0.08 : 0.7),

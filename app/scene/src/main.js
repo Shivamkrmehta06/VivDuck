@@ -2,7 +2,6 @@
 // calls mount (see lib/core/pond3d_web.dart).
 import * as THREE from 'three';
 
-import { makeDuck } from './duck.js';
 import { makeFish } from './fish.js';
 import { makeParticles } from './particles.js';
 import { makePlants } from './plants.js';
@@ -14,8 +13,8 @@ import { makeWater, waveHeight, RIPPLES } from './water.js';
 
 const DISTANCE = 10; // camera to duck
 const EYE = 1.5; // camera above the water
-const DUCK_TALL = 2.6; // units in the drawn duck's box, so both are one size
-const HEADING = 0.5; // turned a little towards the viewer
+const DUCK_TALL = 2.35; // units in the drawn duck's box; sets the scale
+const MAX_PIXELS = 3.2e6; // a full-screen scene on a big monitor draws a little softer
 
 /**
  * Starts the scene in [host] and returns its controls.
@@ -66,8 +65,7 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
   const terrain = makeTerrain();
   const plants = makePlants(shared);
   const fish = makeFish(shared);
-  const duck = makeDuck();
-  scene.add(sky, terrain, plants.group, fish.mesh, duck.group);
+  scene.add(sky, terrain, plants.group, fish.mesh);
 
   const light = new THREE.DirectionalLight('#ffffff', 1);
   light.castShadow = true;
@@ -120,14 +118,13 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
     light.color.copy(shared.uLightColor.value);
     light.intensity = mix(2.3, 3.2, k);
     tint(fill.color, '#ffe6c4', '#fff3dc', k);
-    fill.intensity = mix(1.5, 1.3, k);
+    fill.intensity = mix(2.1, 1.5, k);
     tint(scene.fog.color, '#0a1528', '#cfeee8', k);
     scene.environmentIntensity = mix(3.2, 0.75, k);
     const glow = effects.emissive ? 1 : 0;
     plants.glow.emissiveIntensity = mix(1, 0.12, k) * glow;
     for (const l of plants.lights) l.intensity = mix(3.4, 0, k) * glow;
     fish.material.emissiveIntensity = mix(1, 0.1, k) * glow;
-    duck.gold.emissiveIntensity = mix(2.2, 1.1, k) * glow;
   }
 
   // ── Size ─────────────────────────────────────────────────────────────────
@@ -140,7 +137,7 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
     const h = host.clientHeight;
     if (!w || !h) return;
     box = { w, h };
-    const ratio = Math.min(window.devicePixelRatio || 1, quality.settings.scale);
+    const ratio = Math.min(window.devicePixelRatio || 1, quality.settings.scale, Math.sqrt(MAX_PIXELS / (w * h)));
     renderer.setPixelRatio(ratio);
     renderer.setSize(w, h, false);
     const size = renderer.getDrawingBufferSize(new THREE.Vector2());
@@ -183,7 +180,6 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
   }
 
   // ── Frames ───────────────────────────────────────────────────────────────
-  const aim = new THREE.Vector2();
   let pointer = null;
   let target = shared.uSun.value;
   let ripple = 0;
@@ -207,8 +203,6 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
       addRipple(duckAt.x, duckAt.z, 0.7);
     }
     const height = (x, z) => waveHeight(x, z, t);
-    duck.group.position.x = duckAt.x;
-    duck.update(t, dt, aim, height(duckAt.x, 0), HEADING);
     plants.update(t, height);
     const cursor = pointer && waterAt(pointer.x, pointer.y);
     const threats = [{ x: duckAt.x, z: 0, r: 1.9 }];
@@ -354,6 +348,11 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
       target = on ? 1 : 0;
       wake();
     },
+    /** A small ring on the water, without drops. */
+    ripple(x, y, strength) {
+      const at = still ? null : waterAt(x, y);
+      if (at) addRipple(at.x, at.z, strength);
+    },
     setLayout(next) {
       place = next;
       resize();
@@ -362,9 +361,6 @@ export function mount(host, { layout, sun = false, still = false, onReady = () =
     /** The cursor in the host's CSS pixels, or null when it left. */
     setPointer(x, y) {
       pointer = x == null ? null : { x, y };
-      const head = { x: place.duckX - place.duckH * 0.2, y: place.waterY - place.duckH * 0.5 };
-      if (pointer) aim.set(THREE.MathUtils.clamp((x - head.x) / 420, -1, 1), THREE.MathUtils.clamp((head.y - y) / 300, -1, 1));
-      else aim.set(0, 0);
     },
     /** A click; makes a splash if it is on the water. */
     splash(x, y) {

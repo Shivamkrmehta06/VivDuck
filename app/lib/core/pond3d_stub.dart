@@ -1,12 +1,17 @@
 import 'package:flutter/widgets.dart';
 
+import 'pond.dart';
+
 class Pond3D extends StatelessWidget {
   /// Centre of the duck and its waterline, from this widget's top left.
   final Offset duck;
 
-  /// Height of the duck's box, so the 3D duck matches the drawn one.
+  /// Height of the duck's box, which sets the scale of the pond around it.
   final double duckSize;
   final bool sun;
+
+  /// Ripples dropped here also show on the 3D water.
+  final PondController? ripples;
 
   /// Called with true once the first picture shows, and with false if 3D
   /// can't run or stops.
@@ -23,6 +28,7 @@ class Pond3D extends StatelessWidget {
     required this.duck,
     required this.duckSize,
     required this.sun,
+    this.ripples,
     required this.onReady,
     required this.pointer,
     required this.tap,
