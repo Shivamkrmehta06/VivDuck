@@ -1,0 +1,14 @@
+{
+  "name": "vivduck-scene",
+  "private": true,
+  "type": "module",
+  "description": "The 3D pond on the home page. `npm run build` writes ../web/scene/pond.js, which is committed.",
+  "scripts": {
+    "build": "esbuild src/main.js --bundle --minify --format=esm --target=es2022 --legal-comments=none --outfile=../web/scene/pond.js",
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "three": "0.188.0"
+  }
+}

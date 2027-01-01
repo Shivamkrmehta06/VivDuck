@@ -9,6 +9,7 @@ import '../core/auth.dart';
 import '../core/duck.dart';
 import '../core/effects.dart';
 import '../core/pond.dart';
+import '../core/pond3d.dart';
 import '../core/theme.dart';
 import '../core/widgets.dart';
 import '../report_teacher/teacher_screen.dart';
@@ -92,6 +93,8 @@ class HomeScreen extends StatelessWidget {
 }
 
 /// Full-width hero staged as a pond: copy in the sky, the duck afloat.
+/// On wide browser windows the 3D pond replaces the drawn one once it runs;
+/// until then, and if it can't, the drawn pond and duck stay.
 class _PondHero extends StatefulWidget {
   const _PondHero();
 
@@ -101,22 +104,95 @@ class _PondHero extends StatefulWidget {
 
 class _PondHeroState extends State<_PondHero> {
   final _pond = PondController();
+  final _heroKey = GlobalKey();
+  final _duckKey = GlobalKey();
+  final _pointer = ValueNotifier<Offset?>(null);
+  final _tap = ValueNotifier<Offset?>(null);
+
+  /// Where the drawn duck floats, for placing the 3D one. Null until laid out.
+  Offset? _duck;
+  bool _ready = false; // the 3D pond is on screen
+  bool _covered = false; // ... and has finished fading in over the drawn one
+  bool _failed = false;
 
   @override
   void dispose() {
     _pond.dispose();
+    _pointer.dispose();
+    _tap.dispose();
     super.dispose();
+  }
+
+  void _measure(double water) {
+    final hero = _heroKey.currentContext?.findRenderObject() as RenderBox?;
+    final duck = _duckKey.currentContext?.findRenderObject() as RenderBox?;
+    if (!mounted || hero == null || duck == null) return;
+    final x = duck.localToGlobal(
+      Offset(duck.size.width / 2, 0),
+      ancestor: hero,
+    );
+    final at = Offset(x.dx, hero.size.height - water);
+    if (at != _duck) setState(() => _duck = at);
+  }
+
+  void _on3D(bool ready) {
+    setState(() {
+      _ready = ready;
+      _covered = false;
+      _failed = !ready;
+    });
+    if (!ready) return;
+    Future.delayed(const Duration(seconds: 1), () {
+      if (mounted && _ready) setState(() => _covered = true);
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final phone = context.isPhone;
     final water = phone ? 110.0 : 160.0;
-    return Stack(
+    final use3D = Pond3D.supported && !_failed && context.width >= 900;
+    if (!use3D) _ready = _covered = false;
+    if (use3D) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _measure(water));
+    }
+    final stack = Stack(
+      key: _heroKey,
       children: [
-        Positioned.fill(
-          child: PondBackground(waterHeight: water, controller: _pond),
-        ),
+        if (!_covered)
+          Positioned.fill(
+            child: PondBackground(waterHeight: water, controller: _pond),
+          ),
+        if (use3D && _duck != null)
+          Positioned.fill(
+            key: const ValueKey('pond3d'),
+            child: Pond3D(
+              duck: _duck!,
+              duckSize: _duckSize,
+              sun: !context.isDark,
+              onReady: _on3D,
+              pointer: _pointer,
+              tap: _tap,
+            ),
+          ),
+        // Calm the scene behind the words.
+        if (_ready)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    stops: const [0, 0.3, 0.6],
+                    colors: [
+                      context.bg.withValues(alpha: 0.8),
+                      context.bg.withValues(alpha: 0.68),
+                      context.bg.withValues(alpha: 0),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
         // Fade the deep water into the page background like a shoreline.
         Positioned(
           left: 0,
@@ -143,20 +219,47 @@ class _PondHeroState extends State<_PondHero> {
               children: [
                 const VDTopBar(actions: [ThemeToggle()]),
                 SizedBox(height: phone ? 8 : 24),
-                _Hero(water: water, pond: _pond),
+                _Hero(
+                  water: water,
+                  pond: _pond,
+                  duckKey: _duckKey,
+                  hideDuck: _ready,
+                ),
               ],
             ),
           ),
         ),
       ],
     );
+    if (!use3D) return stack;
+    return MouseRegion(
+      onExit: (_) => _pointer.value = null,
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerHover: (e) => _pointer.value = e.localPosition,
+        onPointerDown: (e) => _tap.value = e.localPosition,
+        child: stack,
+      ),
+    );
   }
 }
+
+/// The hero duck's size on wide screens.
+const _duckSize = 280.0;
 
 class _Hero extends StatelessWidget {
   final double water;
   final PondController pond;
-  const _Hero({required this.water, required this.pond});
+  final GlobalKey duckKey;
+
+  /// Leaves the duck's place empty, for the 3D duck behind it.
+  final bool hideDuck;
+  const _Hero({
+    required this.water,
+    required this.pond,
+    required this.duckKey,
+    required this.hideDuck,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -253,11 +356,17 @@ class _Hero extends StatelessWidget {
       ],
     );
 
-    final size = phone ? 170.0 : 280.0;
+    final size = phone ? 170.0 : _duckSize;
     // The duck's waterline sits ~14% up from the bottom of its box.
     final duck = Column(
       children: [
-        _HeroDuck(size: size, pond: pond, x: phone ? 0.5 : 0.72),
+        _HeroDuck(
+          key: duckKey,
+          size: size,
+          pond: pond,
+          x: phone ? 0.5 : 0.72,
+          hidden: hideDuck,
+        ),
         SizedBox(height: water - size * 0.14),
       ],
     );
@@ -287,7 +396,14 @@ class _HeroDuck extends StatefulWidget {
 
   /// Duck position across the pond (0..1), for placing ripples.
   final double x;
-  const _HeroDuck({required this.size, required this.pond, required this.x});
+  final bool hidden;
+  const _HeroDuck({
+    super.key,
+    required this.size,
+    required this.pond,
+    required this.x,
+    this.hidden = false,
+  });
 
   @override
   State<_HeroDuck> createState() => _HeroDuckState();
@@ -329,7 +445,14 @@ class _HeroDuckState extends State<_HeroDuck> {
           ),
         ),
         const SizedBox(height: 4),
-        Duck(size: widget.size, mood: DuckMood.playful),
+        AnimatedOpacity(
+          opacity: widget.hidden ? 0 : 1,
+          duration: const Duration(milliseconds: 500),
+          child: TickerMode(
+            enabled: !widget.hidden,
+            child: Duck(size: widget.size, mood: DuckMood.playful),
+          ),
+        ),
       ],
     );
   }

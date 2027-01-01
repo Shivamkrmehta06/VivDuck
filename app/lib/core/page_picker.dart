@@ -36,9 +36,7 @@ class _PagePickerState extends State<PagePicker> {
     if (added.isEmpty) return;
     final all = [...widget.pages, ...added];
     final total = all.fold<int>(0, (t, p) => t + p.bytes.length);
-    final tooBig = added.where(
-      (p) => p.bytes.length > maxUploadBytes,
-    );
+    final tooBig = added.where((p) => p.bytes.length > maxUploadBytes);
     setState(() {
       _error = tooBig.isNotEmpty
           ? '${tooBig.first.name} is too large. A photo or PDF can be up to 3 MB.'

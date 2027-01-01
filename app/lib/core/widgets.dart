@@ -656,7 +656,8 @@ class ThemeToggle extends StatelessWidget {
   }
 }
 
-final themeMode = ValueNotifier(ThemeMode.system);
+/// Starts at night: the home page's pond glows best with the sun off.
+final themeMode = ValueNotifier(ThemeMode.dark);
 
 /// Route with a gentle fade + rise transition.
 Route<T> vdRoute<T>(Widget page) => PageRouteBuilder<T>(
