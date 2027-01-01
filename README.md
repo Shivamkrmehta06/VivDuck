@@ -84,10 +84,6 @@ Run each command from the repository root. The backend suite includes an embedde
 
 ## Limitations and future work
 
-```bash
-docker build -t vivduck .
-docker run -p 8000:8000 -e LLM_API_KEY=your-key -e MAIL_USER=you@gmail.com -e MAIL_APP_PASSWORD=your-app-password -v vivduck-data:/data vivduck
-```
 - Evidence checks verify that a quotation exists. A model can still misinterpret its meaning. Teachers should check the rubric, transcription and flagged responses.
 - Timing, copied text and app-switching signals need context. They cannot establish misconduct on their own.
 - Uploads are limited to 3 MB per request. Use fictional or approved, de-identified data for demonstrations.
@@ -95,9 +91,6 @@ docker run -p 8000:8000 -e LLM_API_KEY=your-key -e MAIL_USER=you@gmail.com -e MA
 
 ## Deployment
 
-1. Storage: add a Postgres database (Neon) and connect it, which sets `DATABASE_URL`.
-2. Settings > Environment Variables: add `LLM_API_KEY`, `TEACHER_INVITE_CODE`, `MAIL_USER` and `MAIL_APP_PASSWORD` (see Email codes).
-3. Redeploy, then open `/health`. It should show `"ai":"gemini"` and `"store":"postgres"`.
 Build the Docker image from the repository root. The following example expects `LLM_API_KEY` and `TEACHER_INVITE_CODE` in your shell environment.
 
 ~~~sh
@@ -105,10 +98,13 @@ docker build -t vivduck .
 docker run -p 8000:8000 -e LLM_API_KEY -e TEACHER_INVITE_CODE -v vivduck-data:/data vivduck
 ~~~
 
-**Render:** push to GitHub, then New > Blueprint and pick the repo. `render.yaml` sets everything up; paste your Gemini key and Gmail settings and pick a teacher invite code when asked. The same image runs on Google Cloud Run, Fly.io or Railway; set `LLM_API_KEY`, and mount a volume at `/data` if you want sessions to survive restarts.
 For Vercel, use [vercel.json](vercel.json) and set `DATABASE_URL` for PostgreSQL, the model key and the teacher invite code. For Render, use [render.yaml](render.yaml) and configure persistent storage if sessions must survive restarts. Leave sample sessions and demo accounts disabled on shared deployments.
 
 See [the environment template](backend/.env.example) for server settings and [the client build guide](app/BUILD.md) for Android and iOS setup.
+
+**Render:** push to GitHub, then New > Blueprint and pick the repo. `render.yaml` sets everything up; paste your Gemini key and Gmail settings and pick a teacher invite code when asked. The same image runs on Google Cloud Run, Fly.io or Railway; set `LLM_API_KEY`, and mount a volume at `/data` if you want sessions to survive restarts.
+
+**Android:** `cd app && flutter build apk --dart-define=API_BASE_URL=https://your-deployment-url`.
 
 ### Email codes
 
@@ -136,6 +132,7 @@ Without them, a local server prints each code in its terminal, and a deployed on
 | `SEED_DEMO_ACCOUNTS` | `false` | `true` adds the demo logins above. |
 | `OFFLINE_GRADER` | `false` | `true` grades by keyword matching instead of Gemini. |
 | `AI_RATE_PER_MINUTE` | `40` | Per-IP limit on the AI routes. |
+
 ## Development note
 
 AI coding tools assisted with development and documentation. The application's runtime use of Gemini is described separately in the [architecture notes](docs/Architecture.md).
