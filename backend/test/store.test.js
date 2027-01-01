@@ -15,7 +15,7 @@ for (const kind of ['memory', 'pg']) {
     const a = await boot({ store, seed: NO_SEED });
     const b = await boot({ store, seed: NO_SEED });
     try {
-      await fn(a.call, b.call, store);
+      await fn(a.call, b.call, store, a);
     } finally {
       await a.close();
       await b.close();
@@ -24,8 +24,8 @@ for (const kind of ['memory', 'pg']) {
   }
 
   test(`${kind}: accounts and vivas carry on on another server`, () =>
-    two(async (a, b) => {
-      const reg = await a('POST', '/auth/register', { name: 'Al', email: 'Al@Example.com', password: 'long-enough', role: 'student' });
+    two(async (a, b, _store, { withCode }) => {
+      const reg = await withCode('/auth/register', { name: 'Al', email: 'Al@Example.com', password: 'long-enough', role: 'student' });
       assert.equal(reg.status, 201);
       assert.equal((await b('GET', '/auth/me', undefined, reg.body.token)).body.user.name, 'Al');
       const s = await a('POST', '/sessions', SESSION, reg.body.token);
@@ -38,9 +38,14 @@ for (const kind of ['memory', 'pg']) {
     }));
 
   test(`${kind}: an email registers once, even at the same moment`, () =>
-    two(async (a, b) => {
+    two(async (a, b, _store, { mails }) => {
       const body = { name: 'Al', email: 'al@example.com', password: 'long-enough', role: 'student' };
-      const got = await Promise.all([a, b].map((c) => c('POST', '/auth/register', body)));
+      const codes = [];
+      for (let i = 0; i < 2; i++) {
+        const { challenge_id } = (await a('POST', '/auth/register', body)).body;
+        codes.push({ challenge_id, code: mails.at(-1).code });
+      }
+      const got = await Promise.all([a, b].map((c, i) => c('POST', '/auth/verify', codes[i])));
       assert.deepEqual(got.map((r) => r.status).sort(), [201, 409]);
     }));
 

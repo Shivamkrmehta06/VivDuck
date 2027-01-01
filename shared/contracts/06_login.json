@@ -6,15 +6,9 @@
     "email": "alice@example.com",
     "password": "at-least-8-chars"
   },
-  "response": {
-    "token": "tok_3f9a1c",
-    "user": {
-      "id": "u_a1b2",
-      "name": "Alice Nguyen",
-      "email": "alice@example.com",
-      "role": "student"
-    }
-  },
+  "status": 202,
+  "response": { "challenge_id": "c_5hJ2kQ", "email": "alice@example.com" },
+  "notes": "A 6-digit code is emailed; POST /auth/verify (contract 12) returns the token. The seeded demo accounts skip this: they get 200 with { token, user } straight away.",
   "errors": [
     { "status": 400, "meaning": "Bad input — missing or invalid field", "body": { "error": "request body is invalid" } },
     { "status": 401, "meaning": "Wrong email or password", "body": { "error": "That email and password don't match." } }

@@ -64,7 +64,23 @@ class AppUser {
   };
 }
 
-class AuthResult {
+/// What a login or signup leads to: signed in, or a code to enter first.
+sealed class AuthStep {
+  const AuthStep();
+
+  factory AuthStep.fromJson(Map<String, dynamic> j) => j.containsKey('token')
+      ? AuthResult.fromJson(j)
+      : PendingCode(j['challenge_id'] as String, j['email'] as String);
+}
+
+/// A 6-digit code was emailed to [email] (contract 12).
+class PendingCode extends AuthStep {
+  final String id;
+  final String email;
+  const PendingCode(this.id, this.email);
+}
+
+class AuthResult extends AuthStep {
   final String token;
   final AppUser user;
   const AuthResult(this.token, this.user);
@@ -76,14 +92,20 @@ class AuthResult {
 }
 
 abstract class AuthBackend {
-  Future<AuthResult> login(String email, String password);
-  Future<AuthResult> register({
+  Future<AuthStep> login(String email, String password);
+  Future<AuthStep> register({
     required String name,
     required String email,
     required String password,
     required UserRole role,
     String? inviteCode,
   });
+
+  /// Contract 12.
+  Future<AuthStep> verify(PendingCode pending, String code);
+  Future<AuthStep> resend(PendingCode pending);
+  Future<AuthStep> forgot(String email);
+  Future<AuthStep> reset(PendingCode pending, String code, String password);
 
   /// Contract 11. [token] and [user] are the signed-in session.
   Future<AppUser> updateName(String token, AppUser user, String name);
@@ -106,7 +128,11 @@ class Auth extends ValueNotifier<AppUser?> {
   static const _kToken = 'vd.token';
   static const _kUser = 'vd.user';
 
-  final AuthBackend _backend;
+  AuthBackend _backend;
+
+  @visibleForTesting
+  set backend(AuthBackend b) => _backend = b;
+
   String? _token;
 
   String? get token => _token;
@@ -127,16 +153,18 @@ class Auth extends ValueNotifier<AppUser?> {
     }
   }
 
-  Future<AppUser> login(String email, String password) async =>
-      _save(await _backend.login(email.trim().toLowerCase(), password));
+  /// Null once signed in, else the emailed code to ask for.
+  Future<PendingCode?> login(String email, String password) async =>
+      _take(await _backend.login(email.trim().toLowerCase(), password));
 
-  Future<AppUser> register({
+  /// Null once signed in, else the emailed code to ask for.
+  Future<PendingCode?> register({
     required String name,
     required String email,
     required String password,
     required UserRole role,
     String? inviteCode,
-  }) async => _save(
+  }) async => _take(
     await _backend.register(
       name: name.trim(),
       email: email.trim().toLowerCase(),
@@ -145,6 +173,21 @@ class Auth extends ValueNotifier<AppUser?> {
       inviteCode: inviteCode?.trim(),
     ),
   );
+
+  Future<PendingCode?> verify(PendingCode pending, String code) async =>
+      _take(await _backend.verify(pending, code));
+
+  Future<PendingCode?> resend(PendingCode pending) async =>
+      _take(await _backend.resend(pending));
+
+  Future<PendingCode?> forgot(String email) async =>
+      _take(await _backend.forgot(email.trim().toLowerCase()));
+
+  Future<PendingCode?> reset(
+    PendingCode pending,
+    String code,
+    String password,
+  ) async => _take(await _backend.reset(pending, code, password));
 
   bool get isDemo => _backend is MockAuthBackend;
 
@@ -178,7 +221,17 @@ class Auth extends ValueNotifier<AppUser?> {
     } catch (_) {}
   }
 
-  Future<AppUser> _save(AuthResult r) async {
+  Future<PendingCode?> _take(AuthStep step) async {
+    switch (step) {
+      case PendingCode():
+        return step;
+      case AuthResult():
+        await _save(step);
+        return null;
+    }
+  }
+
+  Future<void> _save(AuthResult r) async {
     _token = r.token;
     value = r.user;
     try {
@@ -186,7 +239,6 @@ class Auth extends ValueNotifier<AppUser?> {
       await prefs.setString(_kToken, r.token);
       await prefs.setString(_kUser, jsonEncode(r.user.toJson()));
     } catch (_) {}
-    return r.user;
   }
 }
 
@@ -194,8 +246,8 @@ class HttpAuthBackend implements AuthBackend {
   final String base;
   HttpAuthBackend(this.base);
 
-  Future<AuthResult> _post(String path, Map<String, dynamic> body) async =>
-      AuthResult.fromJson(await _send('POST', path, body));
+  Future<AuthStep> _post(String path, Map<String, dynamic> body) async =>
+      AuthStep.fromJson(await _send('POST', path, body));
 
   Future<Map<String, dynamic>> _send(
     String method,
@@ -234,11 +286,31 @@ class HttpAuthBackend implements AuthBackend {
   }
 
   @override
-  Future<AuthResult> login(String email, String password) =>
+  Future<AuthStep> login(String email, String password) =>
       _post('/auth/login', {'email': email, 'password': password});
 
   @override
-  Future<AuthResult> register({
+  Future<AuthStep> verify(PendingCode pending, String code) =>
+      _post('/auth/verify', {'challenge_id': pending.id, 'code': code});
+
+  @override
+  Future<AuthStep> resend(PendingCode pending) =>
+      _post('/auth/resend', {'challenge_id': pending.id});
+
+  @override
+  Future<AuthStep> forgot(String email) =>
+      _post('/auth/forgot', {'email': email});
+
+  @override
+  Future<AuthStep> reset(PendingCode pending, String code, String password) =>
+      _post('/auth/reset', {
+        'challenge_id': pending.id,
+        'code': code,
+        'new_password': password,
+      });
+
+  @override
+  Future<AuthStep> register({
     required String name,
     required String email,
     required String password,
@@ -337,6 +409,19 @@ class MockAuthBackend implements AuthBackend {
     accounts.add(_MockAccount(user, password));
     return AuthResult(_token(), user);
   }
+
+  // Demo mode sends no email, so it never asks for a code.
+  static const _noEmail = ApiException("Demo mode doesn't send emails.");
+
+  @override
+  Future<AuthStep> verify(PendingCode pending, String code) => throw _noEmail;
+  @override
+  Future<AuthStep> resend(PendingCode pending) => throw _noEmail;
+  @override
+  Future<AuthStep> forgot(String email) => throw _noEmail;
+  @override
+  Future<AuthStep> reset(PendingCode pending, String code, String password) =>
+      throw _noEmail;
 
   static const _demoLocked = ApiException(
     "Demo accounts are shared, so their name and password can't be changed.",

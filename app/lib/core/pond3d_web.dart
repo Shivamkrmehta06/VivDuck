@@ -4,6 +4,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:web/web.dart' as web;
 
+import 'duck.dart';
 import 'pond.dart';
 
 extension type _Module(JSObject _) implements JSObject {
@@ -11,7 +12,12 @@ extension type _Module(JSObject _) implements JSObject {
 }
 
 extension type _Layout._(JSObject _) implements JSObject {
-  external factory _Layout({double duckX, double waterY, double duckH});
+  external factory _Layout({
+    double duckX,
+    double waterY,
+    double duckH,
+    double roam,
+  });
 }
 
 extension type _Options._(JSObject _) implements JSObject {
@@ -19,6 +25,7 @@ extension type _Options._(JSObject _) implements JSObject {
     _Layout layout,
     bool sun,
     bool still,
+    JSFunction onMove,
     JSFunction onReady,
     JSFunction onFail,
   });
@@ -30,6 +37,10 @@ extension type _Scene(JSObject _) implements JSObject {
   external void setLayout(_Layout layout);
   external void setPointer(double? x, double? y);
   external void splash(double x, double y);
+  external void setMood(String mood);
+  external void setGaze(double? x, double? y);
+  external void shakeHead();
+  external void leap();
   external void dispose();
 }
 
@@ -37,6 +48,12 @@ extension type _Scene(JSObject _) implements JSObject {
 class Pond3D extends StatefulWidget {
   final Offset duck;
   final double duckSize;
+  final double roam;
+  final DuckMood mood;
+  final Offset? gaze;
+  final int shakeSignal;
+  final int jumpSignal;
+  final ValueNotifier<Offset> moved;
   final bool sun;
   final PondController? ripples;
   final ValueChanged<bool> onReady;
@@ -47,6 +64,12 @@ class Pond3D extends StatefulWidget {
     super.key,
     required this.duck,
     required this.duckSize,
+    required this.roam,
+    this.mood = DuckMood.idle,
+    this.gaze,
+    this.shakeSignal = 0,
+    this.jumpSignal = 0,
+    required this.moved,
     required this.sun,
     this.ripples,
     required this.onReady,
@@ -75,6 +98,7 @@ class _Pond3DState extends State<Pond3D> {
     duckX: widget.duck.dx,
     waterY: widget.duck.dy,
     duckH: widget.duckSize,
+    roam: widget.roam,
   );
 
   Future<void> _start(web.HTMLElement host) async {
@@ -91,6 +115,9 @@ class _Pond3DState extends State<Pond3D> {
           layout: _layout,
           sun: widget.sun,
           still: still,
+          onMove: ((double x, double y) {
+            if (mounted) widget.moved.value = Offset(x, y);
+          }).toJS,
           onReady: (() => _report(true)).toJS,
           onFail: ((JSAny? _) {
             _scene = null;
@@ -98,6 +125,8 @@ class _Pond3DState extends State<Pond3D> {
           }).toJS,
         ),
       );
+      _scene?.setMood(widget.mood.name);
+      _scene?.setGaze(widget.gaze?.dx, widget.gaze?.dy);
     } catch (e) {
       debugPrint('3D pond did not load: $e');
       _report(false);
@@ -131,7 +160,15 @@ class _Pond3DState extends State<Pond3D> {
   void didUpdateWidget(Pond3D old) {
     super.didUpdateWidget(old);
     if (old.sun != widget.sun) _scene?.setSun(widget.sun);
-    if (old.duck != widget.duck || old.duckSize != widget.duckSize) {
+    if (old.mood != widget.mood) _scene?.setMood(widget.mood.name);
+    if (old.gaze != widget.gaze) {
+      _scene?.setGaze(widget.gaze?.dx, widget.gaze?.dy);
+    }
+    if (old.shakeSignal != widget.shakeSignal) _scene?.shakeHead();
+    if (old.jumpSignal != widget.jumpSignal) _scene?.leap();
+    if (old.duck != widget.duck ||
+        old.duckSize != widget.duckSize ||
+        old.roam != widget.roam) {
       _scene?.setLayout(_layout);
     }
   }

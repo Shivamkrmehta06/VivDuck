@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "node --watch server/server.js",
     "start": "node server/server.js",
-    "test": "node --test test/*.test.js && TEST_STORE=pg node --test test/api.test.js"
+    "test": "node --test test/*.test.js && TEST_STORE=pg node --test test/api.test.js test/codes.test.js"
   },
   "keywords": [
     "assessment",
@@ -23,6 +23,7 @@
     "cors": "^2.8.6",
     "dotenv": "^18.0.5",
     "express": "^5.2.1",
+    "nodemailer": "^11.4.1",
     "pg": "^8.23.1",
     "zod": "^4.6.5"
   },

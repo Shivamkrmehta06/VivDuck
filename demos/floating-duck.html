@@ -1,0 +1,1309 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Floating duck</title>
+<!--
+  One file, no build step: open it, or serve the folder it is in.
+
+  duck.glb      Put it next to this file (a server is needed: browsers block
+                file:// loads). Without it, a mallard is built in code.
+  Overlay       ?transparent=1, or DuckScene.setTransparent(true). Only the
+                duck and a soft-edged pool of water are drawn, over the page.
+  Options       ?model=other.glb  ?yaw=90 (turn a model that faces elsewhere)
+                ?hdri=sky.hdr  ?breed=pekin (a white duck instead of a mallard)
+-->
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0e1726; font: 16px/1.5 system-ui, sans-serif; color: #fff; }
+  #scene { position: fixed; inset: 0; width: 100%; height: 100%; display: block; z-index: 1; touch-action: pan-y; }
+  .hero { position: fixed; inset: 0; display: grid; align-content: start; justify-items: center; text-align: center; padding: 5vh 24px 0; background: linear-gradient(#173a5e, #2f7f8f 55%, #0f4650); opacity: 0; transition: opacity .5s; }
+  .hero h1 { margin: 0; font-size: clamp(34px, 6vw, 76px); line-height: 1.05; letter-spacing: -.03em; }
+  .hero p { margin: 14px 0 0; font-size: 18px; color: #d7ecf0; }
+  .overlay .hero { opacity: 1; }
+  .overlay #scene { pointer-events: none; } /* the page under it stays clickable */
+  .bar { position: fixed; z-index: 2; left: 16px; bottom: 16px; display: flex; gap: 10px; align-items: center; font-size: 13px; }
+  .bar button { font: inherit; color: #fff; padding: 9px 14px; border: 1px solid #ffffff40; border-radius: 9px; background: #0c1a2bcc; cursor: pointer; }
+  .bar button:hover { background: #16304dcc; }
+  .bar button:focus-visible { outline: 2px solid #ffcb3d; outline-offset: 2px; }
+  .bar span { padding: 5px 9px; border-radius: 7px; background: #0c1a2b99; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<section class="hero"><h1>Explain it to the duck.</h1><p>Your hero section, with the scene floating over it.</p></section>
+<canvas id="scene" aria-label="A duck floating on water. It swims towards your cursor."></canvas>
+<div class="bar"><button id="toggle" type="button" aria-pressed="false">Transparent overlay</button><button id="breed" type="button" hidden>White Pekin</button><span id="status" role="status">Loading…</span></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const query = new URLSearchParams(location.search);
+const CONFIG = {
+  model: query.get('model') ?? 'duck.glb',
+  modelYaw: Number(query.get('yaw') ?? 0), // degrees; 0 means the model looks along +z, the glTF default
+  // Poly Haven, CC0. A sky made in code stands in until it loads, or if it can't.
+  hdri: query.get('hdri') ?? 'https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/kloofendal_48d_partly_cloudy_puresky_1k.hdr',
+  breed: query.get('breed') === 'pekin' ? 'pekin' : 'mallard', // for the duck built in code
+  transparent: query.get('transparent') === '1',
+  roam: 3.5, // how far from the middle the duck swims
+  topSpeed: 1.5,
+};
+const CALM = matchMedia('(prefers-reduced-motion: reduce)').matches; // float only: no chasing, no quick moves
+const { smoothstep, lerp, clamp } = THREE.MathUtils;
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+
+// ── Renderer ───────────────────────────────────────────────────────────────
+const canvas = document.getElementById('scene');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.95;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap; // filtered in hardware, then blurred by light.shadow.radius
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 300);
+camera.position.set(0, 1.75, 7.4);
+camera.layers.enable(1); // the duck's down; shadows skip it
+const orbit = new OrbitControls(camera, canvas);
+orbit.target.set(0, 0.5, 0);
+Object.assign(orbit, { enablePan: false, enableZoom: false, enableDamping: true, minPolarAngle: 0.9, maxPolarAngle: 1.5 });
+
+// ── Outdoor light ──────────────────────────────────────────────────────────
+const sun = new THREE.DirectionalLight('#fff1d6', 2.7);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -3.4, right: 3.4, top: 3.4, bottom: -3.4, near: 1, far: 30 });
+sun.shadow.radius = 5;
+sun.shadow.bias = -0.0006;
+sun.shadow.normalBias = 0.03;
+scene.add(sun, sun.target);
+const sunDir = V(0.78, 0.6, 0.3).normalize();
+const SUN_AZIMUTH = Math.atan2(sunDir.z, sunDir.x); // where the sky's sun is turned to
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+let sky = null;
+let environment = null;
+/**
+ * Lights the scene from an equirectangular float picture: turns it so its sun
+ * stands where we want it, points the shadow light the same way and takes the
+ * sun's own glare out of the soft light, since that light now gives it.
+ */
+function useSky({ data, width: w, height: h, topFirst }) {
+  let best = 0;
+  let at = 0;
+  for (let i = 0; i < w * h; i++) {
+    const l = data[i * 4] + data[i * 4 + 1] + data[i * 4 + 2];
+    if (l > best) { best = l; at = i; }
+  }
+  const row = Math.floor(at / w);
+  const v = topFirst ? 1 - (row + 0.5) / h : (row + 0.5) / h;
+  const wanted = Math.round((SUN_AZIMUTH / (2 * Math.PI) + 0.5) * w);
+  const shift = (at % w) - wanted;
+  const turned = new Float32Array(data.length);
+  for (let y = 0; y < h; y++) {
+    const to = topFirst ? h - 1 - y : y;
+    for (let x = 0; x < w; x++) {
+      const from = (y * w + ((x + shift) % w + w) % w) * 4;
+      for (let c = 0; c < 4; c++) turned[(to * w + x) * 4 + c] = Math.min(data[from + c], 24);
+    }
+  }
+  const up = (v - 0.5) * Math.PI;
+  sunDir.set(Math.cos(SUN_AZIMUTH) * Math.cos(up), Math.sin(up), Math.sin(SUN_AZIMUTH) * Math.cos(up));
+  const texture = new THREE.DataTexture(turned, w, h, THREE.RGBAFormat, THREE.FloatType, THREE.EquirectangularReflectionMapping);
+  texture.magFilter = texture.minFilter = renderer.extensions.has('OES_texture_float_linear') ? THREE.LinearFilter : THREE.NearestFilter;
+  texture.wrapS = THREE.RepeatWrapping;
+  texture.needsUpdate = true;
+  const next = pmrem.fromEquirectangular(texture);
+  scene.environment = next.texture;
+  environment?.dispose();
+  sky?.dispose();
+  environment = next;
+  sky = texture;
+  applyBackground();
+}
+function skyInCode() {
+  const [w, h] = [256, 128];
+  const data = new Float32Array(w * h * 4);
+  const [zenith, horizon, low] = ['#2f6fb5', '#cfe3ee', '#3b5a62'].map((c) => new THREE.Color(c));
+  const c = new THREE.Color();
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const e = ((y + 0.5) / h - 0.5) * Math.PI;
+      const a = ((x + 0.5) / w - 0.5) * 2 * Math.PI;
+      e > 0 ? c.copy(horizon).lerp(zenith, Math.pow(Math.sin(e), 0.5)) : c.copy(horizon).lerp(low, Math.min(1, -e * 6));
+      const near = Math.max(0, Math.cos(a) * Math.cos(e) * Math.cos(0.7) + Math.sin(e) * Math.sin(0.7));
+      const glow = Math.pow(near, 60) * 0.9 + Math.pow(near, 2500) * 60;
+      data.set([c.r + glow, c.g + glow * 0.9, c.b + glow * 0.7, 1], (y * w + x) * 4);
+    }
+  return { data, width: w, height: h, topFirst: false };
+}
+
+// ── Waves ──────────────────────────────────────────────────────────────────
+// Written once and used twice: by the water shader and by the duck's physics.
+const WAVES = [
+  // direction x, z, wavelength, height
+  [0.86, 0.5, 6.4, 0.05],
+  [-0.35, 0.94, 4.3, 0.032],
+  [0.98, -0.2, 2.7, 0.016],
+  [0.3, -0.95, 1.7, 0.008],
+].map(([x, z, length, a]) => {
+  const k = (2 * Math.PI) / length;
+  return { x, z, k, a, w: Math.sqrt(9.8 * k) * 0.55 }; // deep-water speed, slowed for a calm pond
+});
+const waveHeight = (x, z, t) => WAVES.reduce((h, o) => h + Math.sin((o.x * x + o.z * z) * o.k + t * o.w) * o.a, 0);
+const g = (n) => n.toFixed(5);
+const WAVE_GLSL = /* glsl */ `
+  vec3 waves(vec2 p, float t) { // height, and its slope along x and z
+    vec3 r = vec3(0.0); float a;
+    ${WAVES.map((o) => `a = dot(vec2(${g(o.x)}, ${g(o.z)}), p) * ${g(o.k)} + t * ${g(o.w)};
+    r += vec3(sin(a), vec2(${g(o.x)}, ${g(o.z)}) * ${g(o.k)} * cos(a)) * ${g(o.a)};`).join('\n')}
+    return r;
+  }`;
+
+// ── Ripples and wake ───────────────────────────────────────────────────────
+// A small water simulation on the graphics card. The moving hull pushes water
+// down where it is and lets it back up where it was, which makes the V-shaped
+// wake; r = height, g = speed, b = foam.
+const POOL = 24; // size of the simulated square
+const CELLS = 512;
+const ripples = (() => {
+  const type = renderer.extensions.has('OES_texture_float_linear') && renderer.extensions.has('EXT_color_buffer_float') ? THREE.FloatType : THREE.HalfFloatType;
+  const make = () => new THREE.WebGLRenderTarget(CELLS, CELLS, { type, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+  let [now, next] = [make(), make()];
+  const u = {
+    tNow: { value: null },
+    uHull: { value: new THREE.Vector4() }, // x, z, yaw, draught
+    uHullWas: { value: new THREE.Vector4() },
+    uSpeed: { value: 0 },
+    uDrop: { value: new THREE.Vector4(0, 0, 1, 0) }, // x, z, radius, strength
+  };
+  const material = new THREE.ShaderMaterial({
+    uniforms: u,
+    depthTest: false,
+    depthWrite: false,
+    vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: /* glsl */ `
+      varying vec2 vUv;
+      uniform sampler2D tNow; uniform vec4 uHull, uHullWas, uDrop; uniform float uSpeed;
+      vec2 local(vec2 p, vec4 hull) { // x: from stern to bow, y: across
+        p -= hull.xy; float c = cos(hull.z), s = sin(hull.z);
+        return vec2(-(p.x * c - p.y * s), p.x * s + p.y * c);
+      }
+      float hull(vec2 p, vec4 h) { vec2 q = local(p, h) / vec2(1.0, 0.50); return exp(-dot(q, q) * 1.6) * h.w; }
+      void main() {
+        vec2 px = vec2(1.0 / ${CELLS}.0);
+        vec4 c = texture2D(tNow, vUv);
+        float around = texture2D(tNow, vUv + vec2(px.x, 0)).r + texture2D(tNow, vUv - vec2(px.x, 0)).r
+                     + texture2D(tNow, vUv + vec2(0, px.y)).r + texture2D(tNow, vUv - vec2(0, px.y)).r;
+        vec2 p = (vUv - 0.5) * ${POOL}.0;
+        c.g += (around * 0.25 - c.r) * 0.30;
+        c.g *= 0.997;
+        c.r = (c.r + c.g) * 0.9992;
+        c.r += hull(p, uHullWas) - hull(p, uHull);
+        vec2 d = p - uDrop.xy;
+        float r2 = dot(d, d) / (uDrop.z * uDrop.z);
+        c.r += uDrop.w * (1.0 - r2) * exp(-r2);
+        // Foam peels off both sides of the stern and slowly fades.
+        vec2 q = local(p, uHull);
+        float side = exp(-pow((abs(q.y) - 0.34) / 0.07, 2.0)) + 0.5 * exp(-pow(q.y / 0.12, 2.0));
+        c.b = max(c.b * 0.9915, side * exp(-pow((q.x + 1.25) / 0.16, 2.0)) * smoothstep(0.25, 1.3, uSpeed));
+        vec2 edge = smoothstep(vec2(0.0), vec2(0.08), vUv) * smoothstep(vec2(1.0), vec2(0.92), vUv);
+        c.rg *= mix(0.9, 1.0, edge.x * edge.y);
+        gl_FragColor = c;
+      }`,
+  });
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+  quad.frustumCulled = false;
+  const stage = new THREE.Scene();
+  stage.add(quad);
+  const eye = new THREE.Camera();
+  const drops = [];
+  for (const rt of [now, next]) { renderer.setRenderTarget(rt); renderer.setClearColor(0, 0); renderer.clear(); }
+  renderer.setRenderTarget(null);
+  return {
+    get texture() { return now.texture; },
+    drop: (x, z, strength = 0.1, radius = 0.22) => drops.push([x, z, radius, strength]),
+    step(x, z, yaw, draught, speed) {
+      u.tNow.value = now.texture;
+      u.uHullWas.value.copy(u.uHull.value);
+      u.uHull.value.set(x, z, yaw, draught);
+      u.uSpeed.value = speed;
+      u.uDrop.value.set(...(drops.shift() ?? [0, 0, 1, 0]));
+      renderer.setRenderTarget(next);
+      renderer.render(stage, eye);
+      renderer.setRenderTarget(null);
+      [now, next] = [next, now];
+    },
+  };
+})();
+
+// ── Water ──────────────────────────────────────────────────────────────────
+const mirror = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: 2 });
+const mirrorCamera = new THREE.PerspectiveCamera();
+mirrorCamera.layers.enable(1);
+const waterUniforms = THREE.UniformsUtils.merge([THREE.UniformsLib.lights, {
+  uTime: { value: 0 }, tRipples: { value: null }, tMirror: { value: null },
+  uMirrorMatrix: { value: new THREE.Matrix4() }, uSunDir: { value: V(0, 1, 0) }, uSunColor: { value: new THREE.Color() },
+  uDuck: { value: V(0, 0, 0) }, uShape: { value: V(0.13, 1.27, 0.68) }, uStir: { value: 0 }, uOverlay: { value: 0 },
+}]);
+const water = (() => {
+  // Rings that get wider with distance: fine detail near, the horizon far.
+  const [rings, parts] = [170, 260];
+  const pos = [];
+  const index = [];
+  for (let i = 0; i <= rings; i++)
+    for (let j = 0; j <= parts; j++) {
+      const r = 140 * Math.pow(i / rings, 2.7);
+      const a = (j / parts) * Math.PI * 2;
+      pos.push(Math.cos(a) * r, 0, Math.sin(a) * r);
+      if (i < rings && j < parts) {
+        const k = i * (parts + 1) + j;
+        index.push(k, k + 1, k + parts + 1, k + 1, k + parts + 2, k + parts + 1);
+      }
+    }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geometry.setIndex(index);
+  const RIPPLE = /* glsl */ `
+    uniform float uTime; uniform sampler2D tRipples;
+    ${WAVE_GLSL}
+    float calm(vec2 p) { return 1.0 - smoothstep(14.0, 60.0, length(p)); }`;
+  const material = new THREE.ShaderMaterial({
+    uniforms: waterUniforms,
+    lights: true, // brings in the sun's shadow map
+    transparent: true,
+    side: THREE.DoubleSide,
+    vertexShader: /* glsl */ `
+      #include <common>
+      #include <shadowmap_pars_vertex>
+      ${RIPPLE}
+      varying vec3 vWorld;
+      void main() {
+        vec3 transformed = position;
+        transformed.y += waves(position.xz, uTime).x * calm(position.xz) + texture2D(tRipples, position.xz / ${POOL}.0 + 0.5).r;
+        vec3 transformedNormal = normalMatrix * vec3(0.0, 1.0, 0.0);
+        vec4 worldPosition = modelMatrix * vec4(transformed, 1.0);
+        vWorld = worldPosition.xyz;
+        gl_Position = projectionMatrix * viewMatrix * worldPosition;
+        #include <shadowmap_vertex>
+      }`,
+    fragmentShader: /* glsl */ `
+      #include <common>
+      #include <packing>
+      #include <lights_pars_begin>
+      #include <shadowmap_pars_fragment>
+      #include <shadowmask_pars_fragment>
+      ${RIPPLE}
+      uniform sampler2D tMirror; uniform mat4 uMirrorMatrix;
+      uniform vec3 uSunDir, uSunColor; uniform vec3 uDuck, uShape; uniform float uStir, uOverlay; // uDuck: x, z, yaw. uShape: its waterline
+      varying vec3 vWorld;
+      float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+      float noise(vec2 p) {
+        vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+      }
+      float fine(vec2 p) { return noise(p * 2.3 + uTime * vec2(0.35, 0.2)) + 0.5 * noise(p * 5.1 - uTime * vec2(0.3, 0.45)); }
+      void main() {
+        vec2 p = vWorld.xz;
+        float away = length(cameraPosition - vWorld);
+        vec2 uv = p / ${POOL}.0 + 0.5;
+        vec2 px = vec2(1.0 / ${CELLS}.0, 0.0);
+        float cell = 2.0 * ${POOL}.0 / ${CELLS}.0;
+        vec4 here = texture2D(tRipples, uv);
+        vec2 slope = waves(p, uTime).yz * calm(p);
+        slope += vec2(texture2D(tRipples, uv + px.xy).r - texture2D(tRipples, uv - px.xy).r,
+                      texture2D(tRipples, uv + px.yx).r - texture2D(tRipples, uv - px.yx).r) / cell;
+        float e = 0.05, f0 = fine(p);
+        slope += vec2(fine(p + vec2(e, 0)) - f0, fine(p + vec2(0, e)) - f0) / e * 0.022;
+        // Distance from the duck's waterline, along the water.
+        vec2 dq = p - uDuck.xy;
+        float dc = cos(uDuck.z), ds = sin(uDuck.z);
+        vec2 lq = vec2(dq.x * dc - dq.y * ds - uShape.x, dq.x * ds + dq.y * dc);
+        vec2 eq = lq / uShape.yz;
+        float round_ = length(eq);
+        float off = (round_ - 1.0) * round_ / max(length(eq / uShape.yz), 1e-3);
+        vec2 outw = eq / uShape.yz; outw /= max(length(outw), 1e-3);
+        outw = vec2(outw.x * dc + outw.y * ds, -outw.x * ds + outw.y * dc);
+        // Small rings keep leaving the hull as it bobs.
+        float near = exp(-max(off, 0.0) * 5.0) * smoothstep(-0.05, 0.03, off);
+        slope += outw * cos(off * 42.0 - uTime * 4.2) * near * (0.07 + 0.10 * uStir);
+        slope *= 1.0 / (1.0 + away * away * 0.0012); // no sparkle noise far away
+        vec3 n = normalize(vec3(-slope.x, 1.0, -slope.y));
+        vec3 eye = (cameraPosition - vWorld) / away;
+        float facing = max(dot(eye, n), 0.0);
+
+        // What the surface mirrors, bent by its slope.
+        vec4 m = uMirrorMatrix * vec4(vWorld.x, 0.0, vWorld.z, 1.0);
+        vec2 muv = m.xy / m.w + n.xz * vec2(0.9, 0.9) / (1.0 + away * 0.10);
+        vec3 reflected = texture2D(tMirror, clamp(muv, 0.002, 0.998)).rgb;
+
+        // The water's own colour: brighter where a crest lets light through.
+        float sunlit = mix(0.45, 1.0, getShadowMask());
+        float crest = clamp(0.5 + (vWorld.y) * 4.0, 0.0, 1.0);
+        vec3 body = mix(vec3(0.004, 0.030, 0.042), vec3(0.020, 0.130, 0.135), crest * 0.7 + 0.3 * facing);
+        body *= sunlit * 1.5;
+        // The hull keeps the sky off the water that touches it.
+        float contact = exp(-max(off, 0.0) * 13.0) * 0.62 + exp(-max(off, 0.0) * 3.2) * 0.26;
+        body *= 1.0 - contact;
+        reflected *= 1.0 - contact * 0.8;
+
+        float fresnel = 0.02 + 0.98 * pow(1.0 - facing, 5.0);
+        vec3 col = mix(body, reflected, clamp(fresnel * 1.15 + 0.05, 0.0, 1.0));
+        vec3 h = normalize(eye + uSunDir);
+        float glint = pow(max(dot(n, h), 0.0), 700.0) * 9.0 + pow(max(dot(n, h), 0.0), 90.0) * 0.10;
+        col += uSunColor * glint * getShadowMask() * (0.2 + 0.8 * fresnel * 6.0);
+
+        float lace = smoothstep(0.35, 0.85, noise(p * 9.0) * 0.6 + noise(p * 23.0) * 0.5 + here.b * 0.35);
+        float foam = clamp(here.b * lace * 1.1, 0.0, 0.8);
+        // A broken line of bubbles where feathers meet water, and a fainter one outside it.
+        float line = off + (noise(p * 7.0 + uTime * 0.25) - 0.5) * 0.030;
+        float bubbles = smoothstep(0.42, 0.78, noise(p * 30.0 + uTime * 0.3) * 0.6 + noise(p * 71.0) * 0.5);
+        float ring = exp(-pow2((line - 0.022) / 0.013)) * (0.35 + 0.65 * bubbles)
+                   + exp(-pow2((line - 0.085) / 0.012)) * bubbles * 0.45;
+        foam = max(foam, ring * (0.50 + 0.4 * uStir));
+        col = mix(col, vec3(0.80, 0.90, 0.92) * sunlit, foam);
+
+        // See a little way in, so the belly shows under the surface.
+        float solid = mix(0.80, 1.0, clamp(fresnel * 2.0 + foam, 0.0, 1.0));
+        float pool = 1.0 - smoothstep(3.0, 6.2, length(p * vec2(0.82, 1.15)));
+        gl_FragColor = vec4(col, mix(solid, solid * pool, uOverlay));
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+  });
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.receiveShadow = true;
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 1;
+  return mesh;
+})();
+// The dark below the surface.
+const depths = new THREE.Mesh(new THREE.CircleGeometry(140, 48).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: '#06222b' }));
+depths.position.y = -1.6;
+scene.add(water, depths);
+
+function drawMirror() {
+  camera.updateMatrixWorld();
+  const look = camera.getWorldDirection(V());
+  const up = V(0, 1, 0).applyQuaternion(camera.quaternion);
+  mirrorCamera.position.copy(camera.position).setY(-camera.position.y);
+  mirrorCamera.up.copy(up).setY(-up.y);
+  mirrorCamera.lookAt(mirrorCamera.position.clone().add(look.setY(-look.y)));
+  mirrorCamera.projectionMatrix.copy(camera.projectionMatrix);
+  mirrorCamera.projectionMatrixInverse.copy(camera.projectionMatrixInverse);
+  mirrorCamera.updateMatrixWorld();
+  waterUniforms.uMirrorMatrix.value.set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1)
+    .multiply(mirrorCamera.projectionMatrix).multiply(mirrorCamera.matrixWorldInverse);
+  const shown = scene.background;
+  scene.background = sky; // an overlay has no backdrop, but its water still mirrors the sky
+  water.visible = depths.visible = false;
+  renderer.clippingPlanes = [new THREE.Plane(V(0, 1, 0), 0.02)];
+  const shadows = renderer.shadowMap.autoUpdate;
+  renderer.shadowMap.autoUpdate = false;
+  renderer.setRenderTarget(mirror);
+  renderer.clear();
+  renderer.render(scene, mirrorCamera);
+  renderer.setRenderTarget(null);
+  renderer.shadowMap.autoUpdate = shadows;
+  renderer.clippingPlanes = [];
+  water.visible = true;
+  depths.visible = !overlay;
+  scene.background = shown;
+}
+
+// ── A duck built in code ───────────────────────────────────────────────────
+// An adult duck facing -x, about 3 long, with its waterline at y = 0. One
+// smooth body comes from a distance function. Every feather is then laid on
+// that surface and follows its curve, front over back, as on a real bird.
+const seeded = (s) => () => ((s = (s * 16807) % 2147483647) - 1) / 2147483646;
+const smin = (a, b, k) => {
+  const h = Math.max(k - Math.abs(a - b), 0) / k;
+  return Math.min(a, b) - h * h * k * 0.25;
+};
+const ellipsoid = (x, y, z, cx, cy, cz, rx, ry, rz) => {
+  const [a, b, c] = [(x - cx) / rx, (y - cy) / ry, (z - cz) / rz];
+  const k0 = Math.sqrt(a * a + b * b + c * c);
+  const k1 = Math.sqrt((a / rx) ** 2 + (b / ry) ** 2 + (c / rz) ** 2);
+  return k1 === 0 ? -Math.min(rx, ry, rz) : (k0 * (k0 - 1)) / k1;
+};
+/** A cone with round ends in the plane z = 0, from (ax, ay) to (bx, by). */
+const roundCone = (x, y, z, ax, ay, bx, by, ra, rb) => {
+  const [dx, dy] = [bx - ax, by - ay];
+  const t = clamp(((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy), 0, 1);
+  return Math.sqrt((x - ax - dx * t) ** 2 + (y - ay - dy * t) ** 2 + z * z) - (ra + (rb - ra) * t);
+};
+/** Smooth mesh of sdf = 0 inside a box (naive surface nets). */
+function meshOf(sdf, lo, hi, step) {
+  const n = [0, 1, 2].map((i) => Math.ceil((hi[i] - lo[i]) / step) + 1);
+  const at = (i, j, k) => i + n[0] * (j + n[1] * k);
+  const d = new Float32Array(n[0] * n[1] * n[2]);
+  for (let k = 0; k < n[2]; k++) for (let j = 0; j < n[1]; j++) for (let i = 0; i < n[0]; i++)
+    d[at(i, j, k)] = sdf(lo[0] + i * step, lo[1] + j * step, lo[2] + k * step);
+  const vertex = new Int32Array(d.length).fill(-1);
+  const pos = [];
+  const index = [];
+  for (let k = 0; k < n[2] - 1; k++) for (let j = 0; j < n[1] - 1; j++) for (let i = 0; i < n[0] - 1; i++) {
+    let count = 0;
+    const sum = [0, 0, 0];
+    const c = (b) => d[at(i + (b & 1), j + ((b >> 1) & 1), k + (b >> 2))];
+    for (let a = 0; a < 8; a++) for (const bit of [1, 2, 4]) {
+      if (a & bit) continue;
+      const [da, db] = [c(a), c(a | bit)];
+      if (da < 0 === db < 0) continue;
+      const t = da / (da - db);
+      sum[0] += (a & 1) + (bit === 1 ? t : 0);
+      sum[1] += ((a >> 1) & 1) + (bit === 2 ? t : 0);
+      sum[2] += (a >> 2) + (bit === 4 ? t : 0);
+      count++;
+    }
+    if (!count) continue;
+    vertex[at(i, j, k)] = pos.length / 3;
+    pos.push(lo[0] + (i + sum[0] / count) * step, lo[1] + (j + sum[1] / count) * step, lo[2] + (k + sum[2] / count) * step);
+  }
+  const quad = (a, b, c, e, flip) => (flip ? index.push(a, c, b, b, c, e) : index.push(a, b, c, b, e, c));
+  for (let k = 1; k < n[2] - 1; k++) for (let j = 1; j < n[1] - 1; j++) for (let i = 1; i < n[0] - 1; i++) {
+    const s = d[at(i, j, k)] < 0;
+    const v = (x, y, z) => vertex[at(i - x, j - y, k - z)];
+    if (s !== d[at(i + 1, j, k)] < 0) quad(v(0, 1, 1), v(0, 0, 1), v(0, 1, 0), v(0, 0, 0), !s);
+    if (s !== d[at(i, j + 1, k)] < 0) quad(v(1, 0, 1), v(1, 0, 0), v(0, 0, 1), v(0, 0, 0), !s);
+    if (s !== d[at(i, j, k + 1)] < 0) quad(v(1, 1, 0), v(0, 1, 0), v(1, 0, 0), v(0, 0, 0), !s);
+  }
+  const normal = new Float32Array(pos.length);
+  const e = step * 0.5;
+  for (let i = 0; i < pos.length; i += 3) {
+    const [x, y, z] = [pos[i], pos[i + 1], pos[i + 2]];
+    const q = V(sdf(x + e, y, z) - sdf(x - e, y, z), sdf(x, y + e, z) - sdf(x, y - e, z), sdf(x, y, z + e) - sdf(x, y, z - e)).normalize();
+    normal.set([q.x, q.y, q.z], i);
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geometry.setAttribute('normal', new THREE.BufferAttribute(normal, 3));
+  geometry.setIndex(index);
+  return geometry;
+}
+
+// Anatomy.
+const bodyShape = (x, y, z) => {
+  const w = Math.abs(z);
+  let d = ellipsoid(x, y, z, 0.16, 0.1, 0, 1.22, 0.55, 0.66); // broad, boat-like hull
+  d = smin(d, ellipsoid(x, y, z, -0.6, 0.17, 0, 0.56, 0.47, 0.53), 0.34); // breast
+  d = smin(d, roundCone(x, y, z, 0.95, 0.27, 1.5, 0.4, 0.27, 0.06), 0.34); // rump
+  d = smin(d, ellipsoid(x, y, w, 0.34, 0.42, 0.4, 0.82, 0.19, 0.2), 0.16); // folded wings
+  // The neck: forward from the breast, up, then back under the skull.
+  let neck = roundCone(x, y, z, -0.6, 0.38, -0.82, 0.7, 0.34, 0.2);
+  neck = smin(neck, roundCone(x, y, z, -0.82, 0.7, -0.79, 1.05, 0.19, 0.165), 0.12);
+  d = smin(d, neck, 0.2);
+  // A long, low skull that runs down into the bill.
+  let skull = ellipsoid(x, y, z, -0.9, 1.25, 0, 0.3, 0.195, 0.17);
+  skull = smin(skull, ellipsoid(x, y, w, -0.9, 1.17, 0.055, 0.25, 0.14, 0.13), 0.08); // cheeks
+  skull = smin(skull, ellipsoid(x, y, z, -1.13, 1.165, 0, 0.16, 0.115, 0.115), 0.12); // face
+  return smin(d, skull, 0.13);
+};
+const BILL = { from: -1.17, long: 0.52 };
+const billY = (t) => 1.165 - 0.085 * t + 0.03 * t * t;
+const billHalf = (t) => 0.098 - 0.012 * smoothstep(t, 0.05, 0.4) + 0.042 * smoothstep(t, 0.35, 0.82);
+/** One half of the bill: flat, a little wider towards a rounded end. */
+const billShape = (upper) => (x, y, z) => {
+  const t = clamp((BILL.from - x) / BILL.long, 0, upper ? 1 : 0.95);
+  const s = clamp((t - 0.74) / (upper ? 0.26 : 0.21), 0, 1);
+  const end = Math.sqrt(Math.max(1e-5, 1 - s * s));
+  const w = billHalf(t) * end * (upper ? 1 : 0.9);
+  const dy = y - billY(t) + (upper ? 0 : 0.03);
+  const top = upper ? 0.028 + 0.085 * (1 - t) ** 1.9 : 0.02;
+  const h = (dy > 0 ? top : upper ? 0.02 : 0.026) * Math.max(0.35, end);
+  const along = BILL.from - x - t * BILL.long;
+  let d = (Math.sqrt((z / w) ** 2 + (dy / h) ** 2) - 1) * Math.min(h, w);
+  if (along > 0) d = Math.hypot(Math.max(d, 0), along);
+  if (!upper) return d;
+  d = smin(d, ellipsoid(x, y, z, -1.665, billY(0.96) + 0.006, 0, 0.032, 0.022, 0.03), 0.012); // nail
+  const n = ((x + 1.335) / 0.045) ** 2 + ((y - 1.196) / 0.017) ** 2 + ((Math.abs(z) - 0.052) / 0.03) ** 2;
+  return d + 0.018 * Math.exp(-n); // nostrils
+};
+const normalAt = (p) => {
+  const e = 0.012;
+  const d = bodyShape(p.x, p.y, p.z);
+  return { d, n: V(bodyShape(p.x + e, p.y, p.z) - d, bodyShape(p.x, p.y + e, p.z) - d, bodyShape(p.x, p.y, p.z + e) - d).normalize() };
+};
+/** The point where a ray from inside leaves the body. */
+function surface(from, dir) {
+  let t = 0;
+  for (let i = 0; i < 50; i++) t += Math.max(0, -bodyShape(from.x + dir.x * t, from.y + dir.y * t, from.z + dir.z * t) * 0.8);
+  return from.clone().addScaledVector(dir, t);
+}
+const NECK = V(-0.8, 0.72, 0); // the head turns about this
+
+// Plumage. Kinds tell the shader which markings a feather carries.
+const KIND = { plain: 0, flank: 1, wing: 2, flight: 3, mirror: 4, tail: 5, black: 6 };
+const tone = (hex) => new THREE.Color(hex);
+const BREEDS = {
+  mallard: {
+    skin: '#3b322a', head: '#0d6a3c', gloss: 1, ring: '#f1efe8', breast: '#57291a', flank: '#b9b6ae', back: '#6b6155', rump: '#0c0e10',
+    covert: '#82786b', tertial: '#9a9083', flight: '#4a423a', mirror: '#2440a8', tail: '#dcd8cf', bill: '#b5a02c', billRoot: '#8d8426', nail: '#14130f', iris: '#1c0e07', curls: true,
+  },
+  pekin: {
+    skin: '#d8c7a4', head: '#f2ead8', gloss: 0, ring: '#f2ead8', breast: '#f0e6cf', flank: '#f4eddd', back: '#efe5ce', rump: '#f3ecdc',
+    covert: '#f5efe1', tertial: '#f3ebd9', flight: '#f7f2e7', mirror: null, tail: '#f6f0e3', bill: '#f0921e', billRoot: '#e8790f', nail: '#f6c48a', iris: '#22324a', curls: false,
+  },
+};
+
+/** Returns the same handles as a loaded model: see loadModel. */
+function buildDuck(breed = 'mallard') {
+  const look = BREEDS[breed];
+  const paint = Object.fromEntries(Object.entries(look).filter(([, v]) => typeof v === 'string').map(([k, v]) => [k, tone(v)]));
+  const white = breed === 'pekin';
+  const rnd = seeded(31);
+  const duck = new THREE.Group();
+
+  // ── The turning head, shared by everything that covers it ───────────────
+  const turn = { uTurn: { value: new THREE.Matrix3() }, uNeck: { value: NECK } };
+  const BEND = /* glsl */ `
+    uniform mat3 uTurn; uniform vec3 uNeck;
+    float headness(vec3 p) { return smoothstep(0.52, 1.06, p.y) * smoothstep(-0.1, -0.5, p.x); }`;
+  const bendPoint = 'transformed = mix(transformed, uTurn * (transformed - uNeck) + uNeck, headness(position));';
+  const bendNormal = 'objectNormal = normalize(mix(objectNormal, uTurn * objectNormal, headness(position)));';
+  const bendable = (material, { vertex = '', head = '', point = '', fragment = '', color = '', after = '' } = {}) => {
+    material.onBeforeCompile = (s) => {
+      Object.assign(s.uniforms, turn);
+      s.vertexShader = s.vertexShader
+        .replace('#include <common>', `#include <common>\n${BEND}\n${vertex}`)
+        .replace('#include <beginnormal_vertex>', `#include <beginnormal_vertex>\n${bendNormal}`)
+        .replace('#include <begin_vertex>', `#include <begin_vertex>\n${head}\n${point}\n${bendPoint}`);
+      s.fragmentShader = s.fragmentShader
+        .replace('#include <common>', `#include <common>\n${fragment}`)
+        .replace('#include <color_fragment>', `#include <color_fragment>\n${color}`)
+        .replace('#include <metalnessmap_fragment>', `#include <metalnessmap_fragment>\n${after}`);
+    };
+    return material;
+  };
+  const NOISE = /* glsl */ `
+    float h1(vec3 p) { p = fract(p * vec3(0.1031, 0.1030, 0.0973)); p += dot(p, p.yxz + 33.33); return fract((p.x + p.y) * p.z); }
+    float h2(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+    float n2(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(h2(i), h2(i + vec2(1, 0)), f.x), mix(h2(i + vec2(0, 1)), h2(i + vec2(1, 1)), f.x), f.y); }
+    // Structural colour: green face on, blue and violet at a slant.
+    vec3 drake(float slant, float k) {
+      vec3 c = mix(vec3(0.030, 0.30, 0.115), vec3(0.015, 0.20, 0.24), smoothstep(0.25, 0.65, slant));
+      return mix(c, vec3(0.13, 0.06, 0.34), smoothstep(0.62, 1.0, slant)) * k;
+    }
+    #define slantNow() (1.0 - abs(dot(normalize(vViewPosition), normalize(vNormal))))
+  `; // a macro, as vNormal is declared further down
+
+  // ── Skin, with fine velvet on the head and neck ──────────────────────────
+  const geometry = meshOf(bodyShape, [-1.4, -0.6, -0.84], [1.66, 1.56, 0.84], 0.032);
+  const p = geometry.attributes.position;
+  const ringAt = (x, y) => y - 0.66 - (x + 0.8) * 0.45; // above 0 is head, below is breast; higher at the nape
+  const isNeck = (x, y) => x < -0.3 && ringAt(x, y) > -0.045;
+  const colorAt = (x, y, w) => {
+    if (x < -0.3 && ringAt(x, y) > 0.03) return paint.head.clone();
+    if (isNeck(x, y)) return paint.ring.clone();
+    const c = paint.flank.clone();
+    c.lerp(paint.back, smoothstep(y, 0.34, 0.52));
+    c.lerp(paint.breast, 1 - smoothstep(x + w * 0.22 - y * 0.15, -0.56, -0.2));
+    c.lerp(paint.rump, smoothstep(x, 1.0, 1.1));
+    return c;
+  };
+  const colors = [];
+  const gloss = [];
+  const reach = [];
+  for (let i = 0; i < p.count; i++) {
+    const [x, y, z] = [p.getX(i), p.getY(i), p.getZ(i)];
+    const neck = isNeck(x, y);
+    const c = colorAt(x, y, Math.abs(z)).multiplyScalar(neck ? 1 : 0.6);
+    colors.push(c.r, c.g, c.b);
+    gloss.push(look.gloss * (x < -0.3 ? smoothstep(ringAt(x, y), 0.02, 0.05) : 0));
+    reach.push(neck ? 0.02 * (0.25 + 0.75 * (1 - smoothstep(-x, 1.08, 1.22))) : 0);
+  }
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geometry.setAttribute('gloss', new THREE.Float32BufferAttribute(gloss, 1));
+  geometry.setAttribute('reach', new THREE.Float32BufferAttribute(reach, 1));
+  const GLOSS_COLOR = 'diffuseColor.rgb = mix(diffuseColor.rgb, drake(slantNow(), 0.62), vGloss);';
+  const skin = new THREE.Mesh(
+    geometry,
+    bendable(new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.6 }), {
+      vertex: 'attribute float gloss; varying float vGloss;', head: 'vGloss = gloss;',
+      fragment: `varying float vGloss;\n${NOISE}`, color: `${GLOSS_COLOR} diffuseColor.rgb *= 0.6;`, after: 'metalnessFactor = vGloss * 0.8;',
+    }),
+  );
+  skin.castShadow = skin.receiveShadow = true;
+  skin.customDepthMaterial = bendable(new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking }));
+  duck.add(skin);
+
+  // Only the head and neck carry the velvet.
+  const velvet = geometry.clone();
+  const all = geometry.index.array;
+  const some = [];
+  for (let i = 0; i < all.length; i += 3) if (reach[all[i]] && reach[all[i + 1]] && reach[all[i + 2]]) some.push(all[i], all[i + 1], all[i + 2]);
+  velvet.setIndex(some);
+  const LAYERS = 9;
+  const nap = new THREE.InstancedMesh(
+    velvet,
+    bendable(new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.46, sheen: 0.25, sheenRoughness: 0.35, sheenColor: white ? '#fff4dc' : '#2f8f78', alphaToCoverage: true }), {
+      vertex: 'attribute float gloss; attribute float reach; varying float vGloss; varying float vLayer; varying vec3 vRoot;',
+      head: 'vGloss = gloss; vRoot = position;',
+      // Strands lie back along the head, then down the neck.
+      point: `vLayer = (float(gl_InstanceID) + 1.0) / ${LAYERS}.0;
+        vec3 lie = mix(vec3(0.15, -1.0, 0.0), vec3(1.0, -0.12, 0.0), smoothstep(1.02, 1.2, position.y));
+        lie -= normal * dot(lie, normal);
+        transformed += (normal * vLayer * 0.8 + lie * vLayer * vLayer * 2.2) * reach;`,
+      fragment: `varying float vGloss; varying float vLayer; varying vec3 vRoot;\n${NOISE}`,
+      color: `
+        float onHead = smoothstep(1.04, 1.16, vRoot.y + 0.04 * n2(vRoot.xy * 40.0));
+        float strand = mix(h1(floor(vRoot * vec3(120.0, 34.0, 120.0))), h1(floor(vRoot * vec3(34.0, 120.0, 120.0)) + 5.0), onHead);
+        diffuseColor.a = smoothstep(-0.05, 0.22, 0.35 + 0.65 * strand - vLayer);
+        if (diffuseColor.a < 0.06) discard;
+        ${GLOSS_COLOR}
+        diffuseColor.rgb *= (0.62 + 0.5 * vLayer) * (0.8 + 0.4 * strand);`,
+      after: 'metalnessFactor = vGloss * 0.6;',
+    }),
+    LAYERS,
+  );
+  for (let i = 0; i < LAYERS; i++) nap.setMatrixAt(i, new THREE.Matrix4());
+  nap.receiveShadow = true;
+  nap.frustumCulled = false;
+  nap.layers.set(1); // shadows skip it
+  duck.add(nap);
+
+  // ── Feathers ─────────────────────────────────────────────────────────────
+  const plume = () => ({ pos: [], normal: [], uv: [], color: [], mark: [], index: [] });
+  /**
+   * Lays one feather from [at] along [dir]. Each of its points is moved onto
+   * the body, [lift] above it, so it bends with the surface.
+   */
+  function lay(to, { at, dir, out, len, half, lift, tip = 0.014, kind = 0, color, rows = 7, cols = 4, free = 0, curve = 0 }) {
+    const first = to.pos.length / 3;
+    const seed = rnd() * 0.9;
+    const x = dir.clone().addScaledVector(out, -dir.dot(out)).normalize();
+    const side = out.clone().cross(x).normalize();
+    for (let i = 0; i <= rows; i++) {
+      const t = i / rows;
+      // Narrow at the quill, full in the middle, round at the end.
+      const w = half * Math.sqrt(Math.max(0, 1 - Math.max(0, (t - 0.62) / 0.38) ** 2.4)) * (0.45 + 0.55 * smoothstep(t, 0, 0.35)) + 0.0015;
+      for (let j = 0; j <= cols; j++) {
+        const y = (j / cols) * 2 - 1;
+        const q = at.clone().addScaledVector(x, t * len).addScaledVector(side, y * w + curve * t * t * len);
+        const above = lift + tip * t - y * y * half * 0.07;
+        let n = out;
+        for (let pass = 0; pass < 2; pass++) {
+          const s = normalAt(q);
+          const pull = s.d < above ? 1 : 1 - free * t; // never inside; [free] feathers may stand off the body
+          q.addScaledVector(s.n, (above - s.d) * pull);
+          n = free ? out.clone().lerp(s.n, pull) : s.n;
+        }
+        to.pos.push(q.x, q.y, q.z);
+        // Each feather is gently domed, and dips towards its end.
+        const nn = n.clone().addScaledVector(side, y * 0.2).addScaledVector(x, smoothstep(t, 0.55, 1) * 0.2 - 0.04).normalize();
+        to.normal.push(nn.x, nn.y, nn.z);
+        to.uv.push(t, j / cols);
+        to.color.push(color.r, color.g, color.b);
+        to.mark.push(y, len, kind + seed, half);
+        if (i < rows && j < cols) {
+          const k = first + i * (cols + 1) + j;
+          to.index.push(k, k + cols + 1, k + 1, k + 1, k + cols + 1, k + cols + 2);
+        }
+      }
+    }
+  }
+  const feathery = bendable(
+    new THREE.MeshPhysicalMaterial({
+      vertexColors: true, side: THREE.DoubleSide, alphaToCoverage: true, roughness: 0.56,
+      anisotropy: 0.55, sheen: 0.45, sheenRoughness: 0.45, sheenColor: white ? '#fff6e4' : '#a89a86', clearcoat: 0.1, clearcoatRoughness: 0.5,
+    }),
+    {
+      vertex: 'attribute vec4 mark; varying vec4 vMark; varying float vT; varying float vHigh;',
+      head: 'vMark = mark; vT = uv.x; vHigh = position.y;',
+      fragment: `varying vec4 vMark; varying float vT; varying float vHigh;\n${NOISE}`,
+      color: /* glsl */ `
+        float y = vMark.x, a = abs(y), len = vMark.y, kind = floor(vMark.z), seed = fract(vMark.z) * 97.0, across = a * vMark.w;
+        // Barbs leave the quill at a slant; the fringe frays where they end.
+        float barb = vT * len - across * 0.9;
+        float frayed = n2(vec2(barb * 210.0, seed + sign(y) * 9.0));
+        float rim = min((1.0 - a) * 1.6, (1.0 - vT) * len / vMark.w * 1.4);
+        diffuseColor.a = smoothstep(0.02, 0.34, rim + (frayed - 0.5) * 0.3) * smoothstep(0.0, 0.05, vT);
+        if (diffuseColor.a < 0.05) discard;
+        vec3 c = diffuseColor.rgb;
+        float glossy = 0.0;
+        float edge = 1.0 - smoothstep(0.05, 0.55, rim);
+        if (kind == 1.0) { // fine wavy pencil lines
+          float wave = sin((vT * len * 300.0 + n2(vec2(y * 5.0 + seed, vT * 9.0)) * 7.0 + y * y * 5.0));
+          c *= mix(0.62, 1.08, smoothstep(-0.35, 0.45, wave));
+        } else if (kind == 2.0) { // dark middle, pale buff edge
+          c *= mix(0.72, 1.0, smoothstep(0.0, 0.7, a));
+          c = mix(c, c * 1.5 + 0.035, edge * 0.75);
+        } else if (kind == 3.0) {
+          c *= mix(0.75, 1.0, a);
+          c = mix(c, c * 1.9 + 0.03, edge * 0.6);
+        } else if (kind == 4.0) { // the blue wing mirror, black then white at its end
+          float s = slantNow();
+          c = mix(vec3(0.05, 0.10, 0.55), vec3(0.20, 0.05, 0.45), smoothstep(0.3, 0.9, s));
+          glossy = 0.75;
+          float band = smoothstep(0.70, 0.73, vT), tip = smoothstep(0.83, 0.86, vT);
+          c = mix(mix(c, vec3(0.01), band), vec3(0.8), tip);
+          glossy *= 1.0 - band;
+        } else if (kind == 5.0) {
+          c *= mix(0.72, 1.05, smoothstep(0.0, 0.5, a));
+        } else if (kind == 6.0) {
+          c += vec3(0.0, 0.012, 0.010) * slantNow();
+          glossy = 0.25;
+        } else {
+          c = mix(c, c * 1.22 + 0.012, edge * 0.55);
+        }
+        c *= 0.90 + 0.16 * frayed;
+        c *= 1.0 - 0.28 * smoothstep(0.0042, 0.0012, across) * smoothstep(1.0, 0.6, vT) * step(1.5, kind); // quill
+        c *= mix(0.66, 1.0, smoothstep(0.05, 0.62, vT)); // shaded where the one in front lies over it
+        c *= mix(0.45, 1.0, smoothstep(-0.02, 0.12, vHigh)); // wet at the waterline
+        diffuseColor.rgb = c;`,
+      after: 'metalnessFactor = glossy;',
+    },
+  );
+  const grow = (f, parent = duck) => {
+    const g3 = new THREE.BufferGeometry();
+    for (const [name, size, data] of [['position', 3, f.pos], ['normal', 3, f.normal], ['uv', 2, f.uv], ['color', 3, f.color], ['mark', 4, f.mark]])
+      g3.setAttribute(name, new THREE.Float32BufferAttribute(data, size));
+    g3.setIndex(f.index);
+    const mesh = new THREE.Mesh(g3, feathery);
+    mesh.receiveShadow = true;
+    mesh.frustumCulled = false;
+    parent.add(mesh);
+    return mesh;
+  };
+  const vary = (c, k = 0.1) => c.clone().multiplyScalar(1 + (rnd() - 0.5) * 2 * k);
+
+  // Small contour feathers all over, packed by size: fine on the breast, long
+  // on the flanks. They run down the neck, round the breast and back.
+  const coat = plume();
+  const taken = new Map();
+  const order = Array.from({ length: p.count }, (_, i) => i);
+  for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; }
+  const normals = geometry.attributes.normal;
+  for (const i of order) {
+    const at = V(0, 0, 0).fromBufferAttribute(p, i);
+    const w = Math.abs(at.z);
+    if (at.y < -0.16 || at.x > 1.42 || (at.x < -0.3 && ringAt(at.x, at.y) > 0.0)) continue;
+    const front = 1 - smoothstep(at.x, -0.55, 0.1);
+    const len = lerp(0.25, 0.105, front) * (isNeck(at.x, at.y) ? 0.6 : 1);
+    const gap = len * 0.36;
+    const cell = (v) => Math.floor(v / 0.1);
+    let free = true;
+    for (let a = -1; a <= 1 && free; a++) for (let b = -1; b <= 1 && free; b++) for (let c = -1; c <= 1 && free; c++)
+      for (const o of taken.get(`${cell(at.x) + a},${cell(at.y) + b},${cell(at.z) + c}`) ?? []) if (o.distanceToSquared(at) < gap * gap) { free = false; break; }
+    if (!free) continue;
+    const key = `${cell(at.x)},${cell(at.y)},${cell(at.z)}`;
+    taken.has(key) ? taken.get(key).push(at) : taken.set(key, [at]);
+    const down = (1 - smoothstep(at.x, -0.75, -0.35)) * smoothstep(at.y, 0.1, 0.55);
+    const dir = V(lerp(1, 0.25, down), lerp(-0.1 + at.y * 0.05, -1, down), (rnd() - 0.5) * 0.12);
+    const color = colorAt(at.x + (rnd() - 0.5) * 0.16, at.y, w); // markings blend feather by feather
+    const rump = at.x > 1.03;
+    const grey = at.x + w * 0.22 - at.y * 0.15 + (rnd() - 0.5) * 0.2 > -0.34 && !rump;
+    lay(coat, { at, dir, out: V(0, 0, 0).fromBufferAttribute(normals, i), len, half: len * 0.3, lift: 0.002 + rnd() * 0.004, tip: 0.011, rows: 5, cols: 2, kind: white ? KIND.plain : rump ? KIND.black : grey ? KIND.flank : KIND.plain, color: vary(color, 0.09) });
+  }
+  grow(coat);
+
+  // Folded wings, laid from back to front so each row covers the next one's
+  // roots. Angles go from the flank (0) up to the spine (90).
+  const wings = plume();
+  for (const side of [1, -1]) {
+    const put = (x, degrees, rise, o) => {
+      const a = THREE.MathUtils.degToRad(degrees);
+      const at = surface(V(x, 0.3, 0), V(0, Math.sin(a), Math.cos(a) * side));
+      lay(wings, { at, dir: V(1, rise, -side * 0.06), out: normalAt(at).n, ...o, color: vary(o.color, 0.07) });
+    };
+    // Flight feathers: long, narrow, their tips meeting over the rump.
+    for (let i = 0; i < 6; i++) put(0.66 + i * 0.035, 20 + i * 5, 0.04 + i * 0.004, { len: 0.84 - i * 0.045, half: 0.05, lift: 0.014 + i * 0.006, tip: 0.01, kind: KIND.flight, color: paint.flight, rows: 12, free: 0.55, curve: side * 0.05 });
+    if (paint.mirror) for (let i = 0; i < 6; i++) put(0.3 + i * 0.055, 7 + i * 1.6, 0.03, { len: 0.4, half: 0.055, lift: 0.03 + i * 0.002, kind: KIND.mirror, color: paint.mirror, rows: 8 });
+    for (let i = 0; i < 5; i++) put(0.34 + i * 0.05, 30 + i * 10, 0.02, { len: 0.68 - i * 0.03, half: 0.088, lift: 0.03 + i * 0.005, tip: 0.012, kind: white ? KIND.plain : KIND.wing, color: paint.tertial, rows: 12, free: 0.15 });
+    // Coverts, smaller towards the shoulder.
+    for (let row = 7; row >= 0; row--) {
+      const k = row / 7;
+      const count = 8;
+      for (let i = 0; i < count; i++) {
+        const v = (i + (row % 2) * 0.5) / (count - 0.5);
+        put(-0.5 + row * 0.125 + Math.abs(v - 0.45) * 0.14 + (rnd() - 0.5) * 0.02, lerp(12, 80, v), lerp(0.02, -0.04, v), { len: lerp(0.19, 0.34, k), half: lerp(0.055, 0.082, k), lift: 0.05 - row * 0.0035, tip: 0.012, kind: white ? KIND.plain : KIND.wing, color: paint.covert.clone().lerp(paint.flank, (1 - k) * 0.25 + v * 0.1), rows: 8 });
+      }
+    }
+    // Flank feathers close over the wing's lower edge, like a pocket.
+    for (let row = 5; row >= 0; row--)
+      for (let i = 0; i < 3; i++) put(-0.42 + row * 0.19 + i * 0.05, 11 - i * 9, 0.03, { len: 0.31, half: 0.088, lift: 0.054 - row * 0.004 - i * 0.004, tip: 0.01, kind: white ? KIND.plain : KIND.flank, color: paint.flank, rows: 8 });
+  }
+  grow(wings);
+
+  // Tail: a flat fan, its roots under the last coverts.
+  const tail = new THREE.Group();
+  tail.position.set(1.2, 0.36, 0);
+  duck.add(tail);
+  const fan = plume();
+  for (let i = -5; i <= 5; i++) {
+    const s = Math.abs(i);
+    lay(fan, { at: V(1.22, 0.4 - s * 0.008, i * 0.026), dir: V(1, 0.17 - s * 0.006, i * 0.062), out: V(-0.17, 1, i * 0.05).normalize(), len: 0.56 - s * 0.03, half: 0.058, lift: 0.012 - s * 0.001, kind: white ? KIND.plain : KIND.tail, color: vary(paint.tail, 0.05), rows: 8, free: 1 });
+  }
+  grow(fan, tail).position.copy(tail.position).negate();
+  if (look.curls) {
+    const black = new THREE.MeshPhysicalMaterial({ color: '#08110f', roughness: 0.35, sheen: 0.5, sheenColor: '#1d5c50' });
+    for (const [z, k] of [[0.028, 1], [-0.028, 0.86]]) {
+      const path = Array.from({ length: 12 }, (_, i) => { const a = (i / 11) * 4.1; const r = 0.1 * k * (1 - i * 0.028); return V(0.16 + Math.sin(a) * r, 0.12 + 0.1 * k - Math.cos(a) * r, z * (1 + i * 0.05)); });
+      path.unshift(V(-0.02, 0.05, z));
+      const curl = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(path), 40, 0.017, 8), black);
+      curl.scale.z = 1.3;
+      curl.castShadow = true;
+      tail.add(curl);
+    }
+  }
+
+  // ── Bill and eyes ────────────────────────────────────────────────────────
+  const neck = new THREE.Group();
+  neck.position.copy(NECK);
+  duck.add(neck);
+  const face = new THREE.Group();
+  face.position.copy(NECK).negate();
+  neck.add(face);
+  const horn = new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.4, clearcoat: 0.45, clearcoatRoughness: 0.28 });
+  for (const upper of [true, false]) {
+    const shape = meshOf(billShape(upper), [-1.76, 0.96, -0.19], [-1.04, 1.34, 0.19], 0.0105);
+    const q = shape.attributes.position;
+    const c = [];
+    for (let i = 0; i < q.count; i++) {
+      const [x, y, z] = [q.getX(i), q.getY(i), q.getZ(i)];
+      const t = (BILL.from - x) / BILL.long;
+      const k = paint.bill.clone().lerp(paint.billRoot, 1 - smoothstep(t, 0.05, 0.5));
+      k.multiplyScalar(0.94 + 0.1 * Math.sin(x * 70 + Math.sin(z * 60) * 2) * Math.sin(z * 90)); // faint mottling
+      if (upper) {
+        k.multiplyScalar(lerp(0.12, 1, smoothstep(Math.hypot((x + 1.335) / 2.2, y - 1.196, Math.abs(z) - 0.06), 0.008, 0.019))); // nostrils
+        k.lerp(paint.nail, 1 - smoothstep(Math.hypot((x + 1.672) * 0.8, z), 0.022, 0.032));
+        k.multiplyScalar(lerp(0.55, 1, smoothstep(y - billY(clamp(t, 0, 1)), -0.018, -0.004))); // the line where it shuts
+      } else k.multiplyScalar(0.8);
+      c.push(k.r, k.g, k.b);
+    }
+    shape.setAttribute('color', new THREE.Float32BufferAttribute(c, 3));
+    const mesh = new THREE.Mesh(shape, horn);
+    mesh.castShadow = mesh.receiveShadow = true;
+    face.add(mesh);
+  }
+  const ball = new THREE.SphereGeometry(1, 40, 28);
+  const rimmed = new THREE.MeshPhysicalMaterial({ color: white ? '#d9a55a' : '#0b120e', roughness: 0.5 });
+  const wet = new THREE.MeshPhysicalMaterial({ color: paint.iris, roughness: 0.06, clearcoat: 1, clearcoatRoughness: 0.02, envMapIntensity: 1.6 });
+  const glintOf = new THREE.MeshBasicMaterial({ color: '#ffffff', toneMapped: false });
+  const eyes = [1, -1].map((side) => {
+    const out = V(-0.34, 0.16, side).normalize();
+    const eye = new THREE.Group();
+    eye.position.copy(surface(V(-0.965, 1.265, 0), out)).addScaledVector(out, 0.002);
+    eye.quaternion.setFromUnitVectors(V(0, 0, 1), out);
+    face.add(eye);
+    const lid = new THREE.Mesh(new THREE.TorusGeometry(0.045, 0.0085, 10, 36), rimmed);
+    lid.scale.set(1.08, 0.94, 1);
+    lid.position.z = 0.016;
+    const globe = new THREE.Group();
+    const orb = new THREE.Mesh(ball, wet);
+    orb.scale.set(0.046, 0.042, 0.036);
+    const glint = new THREE.Mesh(ball, glintOf);
+    glint.scale.set(0.0085, 0.0085, 0.004);
+    glint.position.set(side * -0.012, 0.018, 0.0325);
+    globe.add(orb, glint);
+    eye.add(lid, globe);
+    return globe;
+  });
+
+  return {
+    root: duck,
+    hull: [0.13, 1.27, 0.68], // the waterline's middle, half length and half width
+    setHead(yaw, tilt, nod) {
+      neck.rotation.set(nod * 0.35, yaw, tilt + nod);
+      neck.updateMatrix();
+      turn.uTurn.value.setFromMatrix4(neck.matrix);
+    },
+    setTail(swing) {
+      tail.rotation.set(swing * 0.35, swing, 0);
+    },
+    setBreath: (k) => duck.scale.set(1, 1 + k * 0.008, 1 + k * 0.016), // the chest fills
+    setBlink(open) {
+      for (const globe of eyes) globe.scale.y = open;
+    },
+  };
+}
+
+// ── Your duck.glb ──────────────────────────────────────────────────────────
+/**
+ * Loads a model, turns it to face -x, scales it to the same length as the
+ * built duck and sits it in the water. Head and tail move through its bones
+ * when it has any with those names; otherwise its skin is bent in the shader.
+ */
+async function loadModel(url) {
+  const gltf = await new GLTFLoader().loadAsync(url);
+  const model = gltf.scene;
+  const pivot = new THREE.Group();
+  pivot.add(model);
+  pivot.rotation.y = THREE.MathUtils.degToRad(CONFIG.modelYaw - 90); // +z to -x
+  const root = new THREE.Group();
+  root.add(pivot);
+  root.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(root);
+  const size = box.getSize(V());
+  if (!(size.length() > 0)) throw new Error('the model is empty');
+  const k = 2.8 / Math.max(size.x, size.z);
+  const mid = box.getCenter(V());
+  pivot.scale.setScalar(k);
+  pivot.position.set(-mid.x * k, -(box.min.y + size.y * 0.24) * k, -mid.z * k);
+  root.updateMatrixWorld(true);
+  const tall = size.y * k;
+
+  const bones = {};
+  const bend = { uTurn: { value: new THREE.Matrix3() }, uNeck: { value: V(-0.45, tall * 0.34, 0) }, uTail: { value: 0 }, uTall: { value: tall * 0.76 } };
+  const meshes = [];
+  model.traverse((o) => {
+    if (o.isBone) for (const part of ['head', 'neck', 'tail']) if (!bones[part] && o.name.toLowerCase().includes(part)) bones[part] = o;
+    if (o.isMesh) meshes.push(o);
+  });
+  const headBone = bones.head ?? bones.neck;
+  for (const mesh of meshes) {
+    mesh.castShadow = mesh.receiveShadow = true;
+    mesh.frustumCulled = false;
+    if (mesh.isSkinnedMesh) continue;
+    const toDuck = { value: mesh.matrixWorld.clone() };
+    const back = { value: mesh.matrixWorld.clone().invert() };
+    const bendable = (m) => {
+      const copy = m.clone();
+      copy.onBeforeCompile = (s) => {
+        Object.assign(s.uniforms, bend, { uToDuck: toDuck, uBack: back });
+        s.vertexShader = s.vertexShader
+          .replace('#include <common>', `#include <common>
+            uniform mat3 uTurn; uniform vec3 uNeck; uniform float uTail, uTall; uniform mat4 uToDuck, uBack;`)
+          .replace('#include <begin_vertex>', `#include <begin_vertex>
+            vec3 dp = (uToDuck * vec4(transformed, 1.0)).xyz;
+            float headness = smoothstep(uTall * 0.42, uTall * 0.66, dp.y) * smoothstep(0.35, -0.1, dp.x);
+            dp = mix(dp, uTurn * (dp - uNeck) + uNeck, headness);
+            dp.z += uTail * smoothstep(0.75, 1.4, dp.x) * 0.45;
+            transformed = (uBack * vec4(dp, 1.0)).xyz;`);
+      };
+      copy.customProgramCacheKey = () => 'bend';
+      return copy;
+    };
+    mesh.material = Array.isArray(mesh.material) ? mesh.material.map(bendable) : bendable(mesh.material);
+  }
+  const mixer = gltf.animations.length ? new THREE.AnimationMixer(model) : null;
+  mixer?.clipAction(gltf.animations.find((a) => /idle|swim|float/i.test(a.name)) ?? gltf.animations[0]).play();
+
+  // Turns a bone about axes of the duck, whatever way the bone itself points.
+  // The turn goes on top of the pose the model's own clip (or nothing) gave it.
+  const poses = new Map(Object.values(bones).map((b) => [b, { own: b.quaternion.clone(), set: b.quaternion.clone() }]));
+  const turnBone = (bone, euler) => {
+    const pose = poses.get(bone);
+    if (!bone.quaternion.equals(pose.set)) pose.own.copy(bone.quaternion); // the clip moved it
+    bone.quaternion.copy(pose.own);
+    const parent = new THREE.Quaternion();
+    for (let p = bone.parent; p && p !== root; p = p.parent) parent.premultiply(p.quaternion);
+    const turn = new THREE.Quaternion().setFromEuler(euler);
+    bone.quaternion.premultiply(parent.clone().invert().multiply(turn).multiply(parent));
+    pose.set.copy(bone.quaternion);
+  };
+  const turn = new THREE.Matrix4();
+  const euler = new THREE.Euler();
+  return {
+    root,
+    mixer,
+    setHead(yaw, tilt, nod) {
+      euler.set(nod * 0.35, yaw, tilt + nod);
+      if (headBone) turnBone(headBone, euler);
+      else bend.uTurn.value.setFromMatrix4(turn.makeRotationFromEuler(euler));
+    },
+    setTail(swing) {
+      if (bones.tail) turnBone(bones.tail, euler.set(0, swing, 0));
+      else bend.uTail.value = swing;
+    },
+    setBreath: (k) => root.scale.set(1, 1 + k * 0.012, 1 + k * 0.022),
+    setBlink() {},
+    hull: [0, (size.x > size.z ? size.x : size.z) * k * 0.46, Math.min(size.x, size.z) * k * 0.46],
+  };
+}
+
+// ── Floating and swimming ──────────────────────────────────────────────────
+/**
+ * A rigid body held up at six points of its hull. Each point is pushed up by
+ * as much water as it displaces, so the duck rides the waves, and pitches and
+ * rolls because the water under bow, stern and sides is at different heights.
+ */
+const boat = {
+  x: 0.1, z: 0.4, y: 0.05, vx: 0, vz: 0, vy: 0,
+  yaw: 0.85, yawV: 0, pitch: 0, pitchV: 0, roll: 0, rollV: 0, speed: 0, draught: 0,
+};
+const KEEL = 0.4;
+const FLOATS = [-0.85, 0, 0.85].flatMap((x) => [[x, -0.42], [x, 0.42]]);
+const LIFT = 9.8 / (KEEL * FLOATS.length); // floats level at its waterline
+const turnTo = (from, to) => Math.atan2(Math.sin(to - from), Math.cos(to - from));
+const goal = new THREE.Vector2(0.1, 0.4);
+/** The way to the viewer, as a heading. */
+const toViewer = () => Math.atan2(camera.position.z - boat.z, boat.x - camera.position.x);
+/** At rest it turns to a three-quarter view: face, eye and bill towards you. */
+function restingYaw() {
+  const v = toViewer();
+  return Math.abs(turnTo(boat.yaw, v - 0.72)) < Math.abs(turnTo(boat.yaw, v + 0.72)) ? v - 0.72 : v + 0.72;
+}
+
+function swim(dt, t) {
+  const b = boat;
+  const [c, s] = [Math.cos(b.yaw), Math.sin(b.yaw)];
+  const [fx, fz] = [-c, s]; // forward
+
+  // Steering: turn first, then paddle; ease off when close.
+  const dx = goal.x - b.x;
+  const dz = goal.y - b.z;
+  const far = Math.hypot(dx, dz);
+  const off = far > 0.25 ? turnTo(b.yaw, Math.atan2(dz, -dx)) : 0;
+  const push = CALM ? 0 : smoothstep(far, 0.45, 2.4) * Math.max(0, Math.cos(off)) ** 1.5;
+  const wantTurn = CALM ? 0 : clamp(off * 1.5, -1.7, 1.7) * smoothstep(far, 0.3, 0.9);
+  const settle = CALM ? 0 : clamp(turnTo(b.yaw, restingYaw()) * 0.9, -0.6, 0.6) * (1 - smoothstep(far, 0.3, 0.7));
+  b.yawV += (wantTurn + settle - b.yawV) * (1 - Math.exp(-dt * 3));
+  b.yaw += b.yawV * dt;
+  const ahead = b.vx * fx + b.vz * fz;
+  const aside = b.vx * -fz + b.vz * fx;
+  const stroke = 1 + 0.3 * Math.sin(t * 7.5); // one foot, then the other
+  const aheadNext = ahead + (push * CONFIG.topSpeed * 1.1 * stroke - ahead * 1.1) * dt;
+  const asideNext = aside * Math.exp(-dt * 3.5); // a hull resists going sideways
+  b.vx = fx * aheadNext - fz * asideNext;
+  b.vz = fz * aheadNext + fx * asideNext;
+  b.x += b.vx * dt;
+  b.z += b.vz * dt;
+  b.speed = Math.hypot(b.vx, b.vz);
+
+  // Buoyancy.
+  let force = -9.8;
+  let pitchT = -aheadNext * 0.30 * push; // the bow lifts under way
+  let rollT = b.yawV * ahead * 0.55; // and it leans in turns
+  let sunk = 0;
+  for (const [lx, lz] of FLOATS) {
+    const wx = b.x + lx * c + lz * s;
+    const wz = b.z - lx * s + lz * c;
+    const level = waveHeight(wx, wz, t);
+    const rising = (waveHeight(wx, wz, t + 0.02) - level) / 0.02;
+    const y = b.y - KEEL + lx * Math.sin(b.pitch) - lz * Math.sin(b.roll);
+    const v = b.vy + lx * b.pitchV - lz * b.rollV;
+    const depth = clamp(level - y, 0, 0.9);
+    const up = depth * LIFT + (depth > 0 ? (rising - v) * 0.5 : 0);
+    force += up;
+    pitchT += lx * up;
+    rollT -= lz * up;
+    sunk += depth;
+  }
+  b.vy += force * dt;
+  b.y += b.vy * dt;
+  b.pitchV += (pitchT / 0.42 - b.pitchV * 0.8) * dt;
+  b.pitch = clamp(b.pitch + b.pitchV * dt, -0.5, 0.5);
+  b.rollV += (rollT / 0.16 - b.rollV * 0.8) * dt;
+  b.roll = clamp(b.roll + b.rollV * dt, -0.5, 0.5);
+  b.draught = (sunk / FLOATS.length) * 0.5;
+}
+
+// ── Small life ─────────────────────────────────────────────────────────────
+const life = {
+  yaw: 0, yawV: 0, tilt: 0, nod: 0,
+  glance: 0, glanceFor: 0, nextGlance: 1.2,
+  shake: 9, nextShake: 3, blink: 2, breath: 0,
+};
+const between = (a, b) => a + Math.random() * (b - a);
+function animate(duck, dt, t, interest) {
+  const l = life;
+  duck.mixer?.update(dt);
+  // Mostly it watches the cursor; now and then something else catches its eye.
+  l.nextGlance -= dt;
+  l.glanceFor -= dt;
+  if (l.nextGlance < 0 && !CALM) {
+    l.glance = between(0.45, 1.15) * (Math.random() < 0.5 ? -1 : 1);
+    l.glanceFor = between(0.25, 0.9);
+    l.nextGlance = l.glanceFor + (Math.random() < 0.35 ? 0.1 : between(1.4, 4.5)); // sometimes two in a row
+    l.cock = between(-0.22, 0.22);
+  }
+  const quick = l.glanceFor > 0;
+  const want = quick ? l.glance : interest.yaw;
+  // A stiff spring: the head snaps round and settles, as birds do.
+  l.yawV += ((want - l.yaw) * (quick ? 320 : 90) - l.yawV * (quick ? 26 : 16)) * dt;
+  l.yaw = clamp(l.yaw + l.yawV * dt, -1.25, 1.25);
+  l.tilt += ((quick ? l.cock : 0) - l.tilt) * (1 - Math.exp(-dt * 12));
+  const bob = Math.sin(t * 7.5) * 0.035 * smoothstep(boat.speed, 0.2, 1.2); // in time with its feet
+  l.nod += (interest.nod + bob - l.nod) * (1 - Math.exp(-dt * 9));
+  // The head stays level while the body rocks under it.
+  duck.setHead(l.yaw, l.tilt * 0.4 - boat.pitch * 0.6, l.nod);
+
+  l.nextShake -= dt;
+  l.shake += dt;
+  if (l.nextShake < 0 && !CALM) {
+    l.shake = 0;
+    l.nextShake = between(4, 9);
+    setTimeout(() => ripples.drop(boat.x + Math.cos(boat.yaw) * 1.1, boat.z - Math.sin(boat.yaw) * 1.1, 0.02, 0.16), 120);
+  }
+  const shaking = l.shake < 0.8 ? Math.sin(l.shake * 62) * Math.sin((l.shake / 0.8) * Math.PI) * 0.32 : 0;
+  duck.setTail(shaking - boat.yawV * 0.14);
+
+  l.breath += dt * lerp(1.7, 3.0, smoothstep(boat.speed, 0.3, 1.4)); // faster when working
+  duck.setBreath(Math.sin(l.breath));
+
+  l.blink -= dt;
+  if (l.blink < -0.13) l.blink = between(1.6, 5);
+  duck.setBlink(l.blink < 0 ? Math.max(0.08, Math.abs(l.blink + 0.065) / 0.065) : 1);
+}
+
+// ── Cursor ─────────────────────────────────────────────────────────────────
+const ray = new THREE.Raycaster();
+const surface0 = new THREE.Plane(V(0, 1, 0), 0);
+const pointer = new THREE.Vector2();
+let pointerAt = -99; // when it last moved
+let clock = 0;
+/** Where a point of the window meets the water, kept within reach. */
+function onWater(e) {
+  const r = canvas.getBoundingClientRect();
+  pointer.set(((e.clientX - r.left) / r.width) * 2 - 1, 1 - ((e.clientY - r.top) / r.height) * 2);
+  ray.setFromCamera(pointer, camera);
+  const hit = ray.ray.intersectPlane(surface0, V());
+  // Above the horizon: head that way, as far as it may go.
+  const p = hit ?? ray.ray.at(60, V()).setY(0);
+  const reach = Math.hypot(p.x, p.z);
+  return { inside: !!hit && reach < POOL / 2 - 1, x: p.x, z: p.z, k: Math.min(1, CONFIG.roam / reach) };
+}
+const seek = (x, z) => goal.set(x, z);
+addEventListener('pointermove', (e) => {
+  if (e.buttons && e.pointerType === 'mouse') return; // dragging turns the camera
+  const p = onWater(e);
+  seek(p.x * p.k, p.z * p.k);
+  pointerAt = clock;
+});
+addEventListener('pointerdown', (e) => {
+  if (e.target.closest?.('button')) return;
+  const p = onWater(e);
+  if (p.inside) ripples.drop(p.x, p.z, 0.14, 0.24);
+  seek(p.x * p.k, p.z * p.k);
+  pointerAt = clock;
+});
+
+// ── Backdrop or overlay ────────────────────────────────────────────────────
+let overlay = CONFIG.transparent;
+function applyBackground() {
+  scene.background = overlay ? null : sky;
+  depths.visible = !overlay;
+  waterUniforms.uOverlay.value = overlay ? 1 : 0;
+}
+function setTransparent(on) {
+  overlay = on;
+  document.body.classList.toggle('overlay', on);
+  document.getElementById('toggle').setAttribute('aria-pressed', on);
+  applyBackground();
+}
+document.getElementById('toggle').onclick = () => setTransparent(!overlay);
+
+// ── Run ────────────────────────────────────────────────────────────────────
+let ratio = Math.min(devicePixelRatio, 2);
+function resize() {
+  const [w, h] = [canvas.clientWidth, canvas.clientHeight];
+  if (!w || !h) return;
+  renderer.setPixelRatio(ratio);
+  renderer.setSize(w, h, false);
+  mirror.setSize(Math.round(w * ratio * 0.6), Math.round(h * ratio * 0.6));
+  camera.aspect = w / h;
+  camera.fov = w < h ? 52 : 30;
+  camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(canvas);
+resize();
+useSky(skyInCode());
+setTransparent(overlay);
+
+const status = document.getElementById('status');
+let duck;
+const breedButton = document.getElementById('breed');
+function useBreed(breed) {
+  if (duck) {
+    float.remove(duck.root);
+    duck.root.traverse((o) => { o.geometry?.dispose(); o.material?.dispose(); });
+  }
+  duck = buildDuck(breed);
+  float.add(duck.root);
+  CONFIG.breed = breed;
+  breedButton.textContent = breed === 'mallard' ? 'White Pekin' : 'Mallard';
+}
+breedButton.onclick = () => useBreed(CONFIG.breed === 'mallard' ? 'pekin' : 'mallard');
+const float = new THREE.Group();
+float.rotation.order = 'YXZ';
+scene.add(float);
+try {
+  duck = await loadModel(CONFIG.model);
+  float.add(duck.root);
+  status.textContent = `Model: ${CONFIG.model.split('/').pop()}`;
+} catch (e) {
+  console.info(`${CONFIG.model} not used (${e.message}); building a duck instead.`);
+  useBreed(CONFIG.breed);
+  breedButton.hidden = false;
+  status.textContent = 'Built-in duck (no duck.glb)';
+}
+new HDRLoader().setDataType(THREE.FloatType).loadAsync(CONFIG.hdri).then(
+  (t) => { useSky({ ...t.image, topFirst: t.flipY }); t.dispose(); },
+  () => console.info('The HDRI did not load; using the sky made in code.'),
+);
+
+const STEP = 1 / 120;
+let debt = 0;
+let last = 0;
+let slow = 0;
+let nextWander = 0;
+function interest() {
+  // The cursor, as a turn of the head; straight ahead once it has been still.
+  if (clock - pointerAt > 3.5) return { yaw: clamp(turnTo(boat.yaw, toViewer()), -1, 1) * 0.35 + Math.sin(clock * 0.5) * 0.12, nod: 0 };
+  const dx = goal.x - boat.x;
+  const dz = goal.y - boat.z;
+  const near = Math.hypot(dx, dz);
+  return near < 0.35 ? { yaw: 0, nod: 0.12 } : { yaw: clamp(turnTo(boat.yaw, Math.atan2(dz, -dx)), -1, 1) * 0.8, nod: near < 1.2 ? 0.1 : 0 };
+}
+function advance(dt) {
+  clock += dt;
+  if (clock - pointerAt > 5 && clock > nextWander) {
+    nextWander = clock + between(4, 8);
+    const a = Math.random() * Math.PI * 2;
+    const r = Math.sqrt(Math.random()) * CONFIG.roam * 0.7;
+    seek(Math.cos(a) * r, Math.sin(a) * r);
+  }
+  debt += dt;
+  let n = 0;
+  while (debt >= STEP) {
+    swim(STEP, clock - debt);
+    debt -= STEP;
+    if (++n % 2 === 0) ripples.step(boat.x, boat.z, boat.yaw, boat.draught, boat.speed);
+  }
+  if (n % 2) ripples.step(boat.x, boat.z, boat.yaw, boat.draught, boat.speed);
+  float.position.set(boat.x, boat.y, boat.z);
+  float.rotation.set(boat.roll, boat.yaw, boat.pitch);
+  animate(duck, dt, clock, interest());
+}
+function draw() {
+  waterUniforms.uShape.value.fromArray(duck.hull);
+  sun.target.position.set(boat.x, 0, boat.z);
+  sun.position.copy(sun.target.position).addScaledVector(sunDir, 12);
+  waterUniforms.uTime.value = clock - debt;
+  waterUniforms.tRipples.value = ripples.texture;
+  waterUniforms.tMirror.value = mirror.texture;
+  waterUniforms.uSunDir.value.copy(sunDir);
+  waterUniforms.uSunColor.value.copy(sun.color).multiplyScalar(sun.intensity * 0.35);
+  waterUniforms.uDuck.value.set(boat.x, boat.z, boat.yaw);
+  waterUniforms.uStir.value = clamp(boat.speed * 0.6 + Math.abs(boat.vy) * 2, 0, 1);
+  drawMirror();
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop((now) => {
+  const ms = last ? now - last : 16;
+  last = now;
+  // Draw fewer pixels if this computer can't keep up.
+  slow = ms > 24 && ms < 300 ? slow + 1 : Math.max(0, slow - 1);
+  if (slow > 50 && ratio > 0.75) { ratio = Math.max(0.75, ratio * 0.8); slow = 0; resize(); }
+  orbit.update();
+  advance(Math.min(ms, 50) / 1000);
+  draw();
+});
+
+/** For the page around it. */
+window.DuckScene = { setTransparent, goTo: (x, z) => { seek(x, z); pointerAt = clock; }, splash: ripples.drop, CONFIG, boat, life, advance, draw, renderer, scene, camera, useBreed, get duck() { return duck; } };
+</script>
+</body>
+</html>

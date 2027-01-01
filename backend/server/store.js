@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const EMPTY = () => ({ users: [], tokens: {}, sessions: {}, questions: {}, sheets: {} });
+const EMPTY = () => ({ users: [], tokens: {}, sessions: {}, questions: {}, sheets: {}, codes: {} });
 const copy = (v) => (v == null ? null : structuredClone(v));
 
 /** Enough for a class on one server. With no DATA_DIR nothing touches disk. */
@@ -80,6 +80,35 @@ export class Store {
       if (id === userId && t !== keep) delete this.data.tokens[t];
     }
     this.save();
+  }
+
+  // Email codes (codes.js)
+  /** Adds a code and forgets those made before [since]. */
+  async addCode(c, since) {
+    for (const old of Object.values(this.data.codes)) if (old.created < since) delete this.data.codes[old.id];
+    this._put('codes', c);
+  }
+  async code(id) {
+    return copy(this._get('codes', id));
+  }
+  async countCodes(email, purpose, since) {
+    return Object.values(this.data.codes).filter((c) => c.email === email && c.purpose === purpose && c.created >= since).length;
+  }
+  /** Counts one try. The code as it now is, or null when it can't be tried any more. */
+  async tryCode(id, maxTries, now) {
+    const c = this._get('codes', id);
+    if (!c || c.used || c.tries >= maxTries || c.expires <= now) return null;
+    c.tries++;
+    this.save();
+    return copy(c);
+  }
+  /** Marks a code used. True for the one request that did it. */
+  async useCode(id) {
+    const c = this._get('codes', id);
+    if (!c || c.used) return false;
+    c.used = true;
+    this.save();
+    return true;
   }
 
   _get(table, id) {

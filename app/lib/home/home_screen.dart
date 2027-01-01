@@ -1,7 +1,10 @@
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../auth/auth_screen.dart';
 import '../core/ambient.dart';
@@ -15,6 +18,7 @@ import '../core/widgets.dart';
 import '../report_teacher/teacher_screen.dart';
 import '../shell/app_shell.dart';
 import '../viva/submit_screen.dart';
+import 'duck_backdrop.dart';
 
 class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key});
@@ -35,66 +39,314 @@ class HomeScreen extends StatelessWidget {
     );
   }
 
-  Widget _landing(BuildContext context) {
-    final phone = context.isPhone;
-    return Scaffold(
-      body: SingleChildScrollView(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const _PondHero(),
-            PageBody(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  SizedBox(height: phone ? 32 : 56),
-                  const Reveal(child: _About()),
-                  SizedBox(height: phone ? 56 : 96),
-                  const Reveal(
-                    child: _SectionHeader(
-                      eyebrow: "Who it's for",
-                      title: 'Built for students and teachers',
-                    ),
-                  ),
-                  const SizedBox(height: 24),
-                  const Reveal(
-                    delay: Duration(milliseconds: 80),
-                    child: _RoleCards(),
-                  ),
-                  SizedBox(height: phone ? 56 : 96),
-                  const Reveal(
-                    child: _SectionHeader(
-                      eyebrow: 'How it works',
-                      title: 'From answer to feedback in three steps',
-                      color: VD.teal,
-                    ),
-                  ),
-                  const SizedBox(height: 28),
-                  const _HowItWorks(),
-                  SizedBox(height: phone ? 56 : 96),
-                  const Reveal(
-                    child: _SectionHeader(
-                      eyebrow: 'Fair by design',
-                      title: 'Why you can trust the marks',
-                    ),
-                  ),
-                  const SizedBox(height: 28),
-                  const _TrustPoints(),
-                  SizedBox(height: phone ? 56 : 96),
-                  const _Footer(),
-                ],
+  Widget _landing(BuildContext context) => const Scaffold(body: _Landing());
+}
+
+/// The pond, then four pages of words on the same water. Scrolling doesn't
+/// slide them: the words fade over while the duck swims to the next page.
+class _Landing extends StatefulWidget {
+  const _Landing();
+
+  @override
+  State<_Landing> createState() => _LandingState();
+}
+
+class _LandingState extends State<_Landing>
+    with SingleTickerProviderStateMixin {
+  static const _names = [
+    'The pond',
+    'What is VivDuck',
+    'How it works',
+    'Fair by design',
+    'Who built it',
+  ];
+
+  static const _pages = <Widget>[
+    Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _About(),
+        SizedBox(height: 72),
+        _Topic(
+          eyebrow: "Who it's for",
+          title: 'Built for students and teachers',
+          child: _RoleCards(),
+        ),
+      ],
+    ),
+    Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _Topic(
+          eyebrow: 'How it works',
+          title: 'From answer to feedback in three steps',
+          color: VD.teal,
+          child: _HowItWorks(),
+        ),
+        SizedBox(height: 64),
+        _Topic(
+          eyebrow: 'Also inside',
+          title: 'Made for a whole class',
+          child: _AlsoInside(),
+        ),
+      ],
+    ),
+    _Topic(
+      eyebrow: 'Fair by design',
+      title: 'Why you can trust the marks',
+      child: _TrustPoints(),
+    ),
+    Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [_Maker(), SizedBox(height: 56), _Footer()],
+    ),
+  ];
+
+  /// Where the reader is: 0 is the pond, 1 the first page of words.
+  late final AnimationController _at;
+  int _page = 0;
+  bool _back = false;
+
+  Duration _lastWheel = Duration.zero;
+  double _lastDelta = 0, _pushed = 0;
+  bool _spent = false;
+
+  @override
+  void initState() {
+    super.initState();
+    DuckBackdrop.load();
+    _at = AnimationController(
+      vsync: this,
+      upperBound: _pages.length.toDouble(),
+    );
+  }
+
+  @override
+  void dispose() {
+    _at.dispose();
+    super.dispose();
+  }
+
+  void _go(int page) {
+    final to = page.clamp(0, _pages.length);
+    if (to == _page) return;
+    _back = to < _page;
+    _page = to;
+    _at.animateTo(
+      to.toDouble(),
+      duration: Duration(
+        milliseconds: MediaQuery.disableAnimationsOf(context) ? 1 : 1000,
+      ),
+      curve: Curves.easeInOutSine,
+    );
+  }
+
+  /// One push of the wheel or trackpad turns one page, however long the
+  /// trackpad keeps rolling afterwards.
+  void _wheel(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent) return;
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      final dy = event.scrollDelta.dy;
+      final fresh =
+          event.timeStamp - _lastWheel > const Duration(milliseconds: 180) ||
+          dy.abs() > _lastDelta.abs() * 1.6 + 6 ||
+          dy.abs() >= 100;
+      _lastWheel = event.timeStamp;
+      _lastDelta = dy;
+      if (_at.isAnimating) return;
+      if (fresh && _spent) {
+        _spent = false;
+        _pushed = 0;
+      }
+      if (_spent) return;
+      _pushed = _pushed.sign == dy.sign ? _pushed + dy : dy;
+      if (_pushed.abs() < 24) return;
+      _spent = true;
+      _go(_page + (_pushed > 0 ? 1 : -1));
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    // Too small to hold a whole page of words: scroll them the usual way.
+    if (size.width < 960 || size.height < 640) return _plain(size);
+    void next() => _go(_page + 1);
+    void back() => _go(_page - 1);
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.arrowDown): next,
+        const SingleActivator(LogicalKeyboardKey.pageDown): next,
+        const SingleActivator(LogicalKeyboardKey.arrowUp): back,
+        const SingleActivator(LogicalKeyboardKey.pageUp): back,
+        const SingleActivator(LogicalKeyboardKey.home): () => _go(0),
+        const SingleActivator(LogicalKeyboardKey.end): () => _go(_pages.length),
+      },
+      child: Focus(
+        autofocus: true,
+        child: Listener(
+          onPointerSignal: _wheel,
+          child: GestureDetector(
+            onVerticalDragEnd: (d) {
+              final v = d.primaryVelocity ?? 0;
+              if (v.abs() > 120) _go(_page + (v < 0 ? 1 : -1));
+            },
+            child: AnimatedBuilder(
+              animation: _at,
+              // Larger text may need more height: cut the water, not the words.
+              child: SingleChildScrollView(
+                physics: const NeverScrollableScrollPhysics(),
+                child: _PondHero(onMore: () => _go(1)),
               ),
+              builder: (context, hero) => _stage(size, _at.value, hero!),
             ),
-          ],
+          ),
         ),
       ),
     );
   }
+
+  Widget _stage(Size size, double at, Widget hero) => ClipRect(
+    child: Stack(
+      fit: StackFit.expand,
+      children: [
+        // Moved out of view once covered, which also rests the 3D pond.
+        Transform.translate(
+          offset: Offset(0, at >= 1 ? -size.height * 2 : 0),
+          child: hero,
+        ),
+        if (at > 0)
+          IgnorePointer(
+            ignoring: at < 0.5,
+            child: Opacity(
+              opacity: Curves.easeIn.transform((at / 0.9).clamp(0, 1)),
+              child: DuckBackdrop(at: at - 1, back: _back),
+            ),
+          ),
+        for (final (i, page) in _pages.indexed)
+          if ((at - 1 - i).abs() < 0.35) _words(size, page, at - 1 - i),
+        Positioned(
+          right: 14,
+          top: 0,
+          bottom: 0,
+          child: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final (i, name) in _names.indexed)
+                  _PageDot(
+                    name: name,
+                    on: i == at.round(),
+                    onTap: () => _go(i),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  /// A page's words, [off] pages away from being in front.
+  Widget _words(Size size, Widget page, double off) => IgnorePointer(
+    ignoring: off.abs() > 0.1,
+    child: Opacity(
+      opacity: Curves.easeOut.transform(1 - (off.abs() / 0.35).clamp(0, 1)),
+      child: Transform.translate(
+        offset: Offset(0, -off * 90),
+        child: Padding(
+          // Above the water where the window is tall enough for it.
+          padding: EdgeInsets.only(
+            top: 24,
+            bottom: math.max(
+              24,
+              math.min(size.height * 0.165, (size.height - 640) * 0.9),
+            ),
+          ),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: SizedBox(
+              width: size.width,
+              child: PageBody(child: page),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  Widget _plain(Size size) => SingleChildScrollView(
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const _PondHero(),
+        for (final (i, page) in _pages.indexed)
+          DuckBackdrop(
+            at: i.toDouble(),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: size.height),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(0, 56, 0, 120),
+                child: PageBody(child: page),
+              ),
+            ),
+          ),
+      ],
+    ),
+  );
 }
 
-/// Full-width hero staged as a pond: copy in the sky, the duck afloat.
+class _PageDot extends StatelessWidget {
+  final String name;
+  final bool on;
+  final VoidCallback onTap;
+  const _PageDot({required this.name, required this.on, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+    tooltip: name,
+    visualDensity: VisualDensity.compact,
+    onPressed: onTap,
+    icon: AnimatedContainer(
+      duration: const Duration(milliseconds: 300),
+      width: 8,
+      height: on ? 22 : 8,
+      decoration: BoxDecoration(
+        color: on ? VD.yellow : context.inkSoft.withValues(alpha: 0.5),
+        borderRadius: BorderRadius.circular(4),
+      ),
+    ),
+  );
+}
+
+/// One topic: its heading, then what it has to say.
+class _Topic extends StatelessWidget {
+  final String eyebrow, title;
+  final Color color;
+  final Widget child;
+  const _Topic({
+    required this.eyebrow,
+    required this.title,
+    this.color = VD.orange,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      _SectionHeader(eyebrow: eyebrow, title: title, color: color),
+      const SizedBox(height: 36),
+      child,
+    ],
+  );
+}
+
+/// Full-screen hero staged as a pond: copy in the sky, the duck afloat.
 class _PondHero extends StatefulWidget {
-  const _PondHero();
+  /// Goes to the next page; null when the page below is simply scrolled to.
+  final VoidCallback? onMore;
+  const _PondHero({this.onMore});
 
   @override
   State<_PondHero> createState() => _PondHeroState();
@@ -112,13 +364,15 @@ class _PondHeroState extends State<_PondHero> {
 
   @override
   Widget build(BuildContext context) {
-    final phone = context.isPhone;
-    final water = phone ? 110.0 : 160.0;
+    final height = MediaQuery.sizeOf(context).height;
+    // Taller windows get deeper water; short ones keep room for the words.
+    final water = (height - 600).clamp(160.0, 320.0);
     return PondStage(
       waterHeight: water,
       controller: _pond,
       duckKey: _duckKey,
       duckSize: _duckSize,
+      roam: (context.width * 0.12).clamp(0, 150),
       scrim: LinearGradient(
         stops: const [0, 0.3, 0.6],
         colors: [
@@ -150,16 +404,41 @@ class _PondHeroState extends State<_PondHero> {
           SafeArea(
             bottom: false,
             child: PageBody(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const VDTopBar(actions: [ThemeToggle()]),
-                  SizedBox(height: phone ? 8 : 24),
-                  _Hero(water: water, pond: _pond, duckKey: _duckKey),
-                ],
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minHeight: height - MediaQuery.paddingOf(context).top,
+                ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const VDTopBar(actions: [ThemeToggle()]),
+                    _Hero(
+                      water: water,
+                      // Lifts the words towards the middle of a tall sky.
+                      lift: ((height - water - 500) * 0.4).clamp(0.0, 200.0),
+                      pond: _pond,
+                      duckKey: _duckKey,
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
+          if (widget.onMore != null)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 16,
+              child: Center(
+                child: TextButton.icon(
+                  onPressed: widget.onMore,
+                  icon: const Icon(Icons.keyboard_arrow_down_rounded),
+                  iconAlignment: IconAlignment.end,
+                  label: const Text('What is VivDuck?'),
+                ),
+              ),
+            ),
         ],
       ),
     );
@@ -170,29 +449,26 @@ class _PondHeroState extends State<_PondHero> {
 const _duckSize = 280.0;
 
 class _Hero extends StatelessWidget {
-  final double water;
+  final double water, lift;
   final PondController pond;
   final GlobalKey duckKey;
-  const _Hero({required this.water, required this.pond, required this.duckKey});
+  const _Hero({
+    required this.water,
+    required this.lift,
+    required this.pond,
+    required this.duckKey,
+  });
 
   @override
   Widget build(BuildContext context) {
-    final phone = context.isPhone;
-    // Sized so the headline holds two lines even on a narrow phone.
-    final headline = phone
-        ? context.text.displaySmall?.copyWith(fontSize: 31, height: 1.12)
-        : context.text.displayMedium?.copyWith(height: 1.08);
+    final headline = context.text.displayMedium?.copyWith(height: 1.08);
     void openTeacher() =>
         openGated(context, page: const TeacherScreen(), role: UserRole.teacher);
     final copy = Column(
-      crossAxisAlignment: phone
-          ? CrossAxisAlignment.center
-          : CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (!phone) ...[
-          const FadeSlideIn(child: _HeroBadge()),
-          const SizedBox(height: 22),
-        ],
+        const FadeSlideIn(child: _HeroBadge()),
+        const SizedBox(height: 22),
         FadeSlideIn(
           delay: const Duration(milliseconds: 80),
           child: Text.rich(
@@ -211,11 +487,10 @@ class _Hero extends StatelessWidget {
                 const TextSpan(text: ' shown.'),
               ],
             ),
-            textAlign: phone ? TextAlign.center : TextAlign.start,
             style: headline,
           ),
         ),
-        SizedBox(height: phone ? 14 : 20),
+        const SizedBox(height: 20),
         FadeSlideIn(
           delay: const Duration(milliseconds: 160),
           child: ConstrainedBox(
@@ -224,7 +499,6 @@ class _Hero extends StatelessWidget {
               'VivDuck grades descriptive answers against a rubric, quotes the '
               'student\'s own words behind every mark, then asks three '
               'follow-up questions to check they understand what they wrote.',
-              textAlign: phone ? TextAlign.center : TextAlign.start,
               style: context.text.titleMedium?.copyWith(
                 color: context.inkSoft,
                 fontWeight: FontWeight.w500,
@@ -233,15 +507,13 @@ class _Hero extends StatelessWidget {
             ),
           ),
         ),
-        SizedBox(height: phone ? 24 : 34),
+        const SizedBox(height: 34),
         FadeSlideIn(
           delay: const Duration(milliseconds: 240),
           child: Wrap(
             spacing: 12,
-            runSpacing: 4,
-            direction: phone ? Axis.vertical : Axis.horizontal,
+            runSpacing: 8,
             crossAxisAlignment: WrapCrossAlignment.center,
-            alignment: WrapAlignment.center,
             children: [
               Shine(
                 child: FilledButton.icon(
@@ -251,43 +523,31 @@ class _Hero extends StatelessWidget {
                   label: const Text('Answer a question'),
                 ),
               ),
-              // A quieter secondary on phones keeps one clear call to action.
-              if (phone)
-                TextButton.icon(
-                  onPressed: openTeacher,
-                  icon: const Icon(Icons.insights_rounded),
-                  label: const Text("I'm a teacher"),
-                )
-              else
-                OutlinedButton.icon(
-                  onPressed: openTeacher,
-                  icon: const Icon(Icons.insights_rounded),
-                  label: const Text("I'm a teacher"),
-                ),
+              OutlinedButton.icon(
+                onPressed: openTeacher,
+                icon: const Icon(Icons.insights_rounded),
+                label: const Text("I'm a teacher"),
+              ),
             ],
           ),
         ),
       ],
     );
 
-    final size = phone ? 170.0 : _duckSize;
     // The duck's waterline sits ~14% up from the bottom of its box.
     final duck = Column(
       children: [
-        _HeroDuck(key: duckKey, size: size, pond: pond, x: phone ? 0.5 : 0.72),
-        SizedBox(height: water - size * 0.14),
+        _HeroDuck(key: duckKey, size: _duckSize, pond: pond, x: 0.72),
+        SizedBox(height: water - _duckSize * 0.14),
       ],
     );
-    if (phone) {
-      return Column(children: [copy, const SizedBox(height: 16), duck]);
-    }
     return Row(
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
         Expanded(
           flex: 6,
           child: Padding(
-            padding: EdgeInsets.only(bottom: water + 56),
+            padding: EdgeInsets.only(bottom: water + 40 + lift),
             child: copy,
           ),
         ),
@@ -347,11 +607,15 @@ class _HeroDuckState extends State<_HeroDuck> {
           height: 84,
           child: Align(
             alignment: Alignment.bottomCenter,
-            child: _SpeechBubble(text: 'What if the list were not sorted?'),
+            child: WithPondDuck(
+              child: _SpeechBubble(text: 'What if the list were not sorted?'),
+            ),
           ),
         ),
         const SizedBox(height: 4),
-        Duck(size: widget.size, mood: DuckMood.playful),
+        PondDuckSpot(
+          child: Duck(size: widget.size, mood: DuckMood.playful),
+        ),
       ],
     );
   }
@@ -675,7 +939,7 @@ class _TrustPoints extends StatelessWidget {
     ),
     (
       Icons.school_outlined,
-      'Teachers have the last word',
+      'Teachers decide',
       'Pasted answers and unclear handwriting are flagged too, and a teacher can record their own score.',
       VD.orange,
     ),
@@ -684,11 +948,8 @@ class _TrustPoints extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final items = [
-      for (final (i, p) in _points.indexed)
-        Reveal(
-          delay: Duration(milliseconds: 80 * i),
-          child: _Step(icon: p.$1, title: p.$2, body: p.$3, color: p.$4),
-        ),
+      for (final p in _points)
+        _Step(icon: p.$1, title: p.$2, body: p.$3, color: p.$4),
     ];
     if (context.isPhone) {
       return Column(
@@ -696,15 +957,198 @@ class _TrustPoints extends StatelessWidget {
         children: items.expand((w) => [w, const SizedBox(height: 36)]).toList(),
       );
     }
-    Widget pair(int i) => Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Expanded(child: items[i]),
-        const SizedBox(width: 48),
-        Expanded(child: items[i + 1]),
+        const _MarkedExample(),
+        const SizedBox(height: 40),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (final (i, item) in items.indexed) ...[
+              if (i > 0) const SizedBox(width: 32),
+              Expanded(child: item),
+            ],
+          ],
+        ),
       ],
     );
-    return Column(children: [pair(0), const SizedBox(height: 40), pair(2)]);
+  }
+}
+
+/// A short answer as VivDuck marks it: each rubric point beside the words that
+/// earned it. The marks follow the real rule (backend/ai/scoring.js): solid
+/// earns a point's full weight, partial half and missing nothing.
+class _MarkedExample extends StatelessWidget {
+  const _MarkedExample();
+
+  /// The answer in pieces, each with the colour of the point it is proof for.
+  static const _answer = <(String, Color?)>[
+    ('Binary search only works on a sorted list.', VD.partial),
+    (' ', null),
+    (
+      'It looks at the middle element and compares it with the target.',
+      VD.solid,
+    ),
+    (' ', null),
+    (
+      'If the target is bigger it throws away the left half, otherwise the right half.',
+      VD.solid,
+    ),
+  ];
+
+  static const _points = [
+    (
+      'The list must be sorted, and why',
+      'Partial: the reason is missing',
+      '1.5 / 3',
+      VD.partial,
+      Icons.remove_rounded,
+    ),
+    (
+      'Compares the target with the middle',
+      'Solid: quoted from the answer',
+      '3 / 3',
+      VD.solid,
+      Icons.check_rounded,
+    ),
+    (
+      "Drops the half that can't hold the target",
+      'Solid: quoted from the answer',
+      '2 / 2',
+      VD.solid,
+      Icons.check_rounded,
+    ),
+    (
+      'Takes about log n steps',
+      'Missing: no words to quote, so no marks',
+      '0 / 2',
+      VD.missing,
+      Icons.close_rounded,
+    ),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final soft = TextStyle(color: context.inkSoft, fontSize: 13.5);
+    Widget label(String text) => Text(
+      text,
+      style: TextStyle(
+        fontSize: 11,
+        letterSpacing: 1.4,
+        fontWeight: FontWeight.w600,
+        color: context.inkSoft,
+      ),
+    );
+    return VDCard(
+      padding: const EdgeInsets.all(26),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            flex: 5,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                label('EXAMPLE ANSWER'),
+                const SizedBox(height: 8),
+                Text(
+                  'How does binary search work, and how fast is it?',
+                  style: context.text.titleMedium,
+                ),
+                const SizedBox(height: 14),
+                Text.rich(
+                  TextSpan(
+                    children: [
+                      for (final (text, color) in _answer)
+                        TextSpan(
+                          text: text,
+                          style: color == null
+                              ? null
+                              : TextStyle(
+                                  backgroundColor: color.withValues(
+                                    alpha: context.isDark ? 0.3 : 0.16,
+                                  ),
+                                ),
+                        ),
+                    ],
+                  ),
+                  style: TextStyle(
+                    color: context.ink,
+                    fontSize: 16,
+                    height: 1.75,
+                  ),
+                ),
+                const SizedBox(height: 18),
+                Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 12,
+                  children: [
+                    Text('6.5 / 10', style: context.text.headlineSmall),
+                    Text('the four points added up', style: soft),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 44),
+          Expanded(
+            flex: 6,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                label('HOW IT IS MARKED'),
+                const SizedBox(height: 4),
+                for (final (i, p) in _points.indexed) ...[
+                  if (i > 0) Divider(height: 1, color: context.line),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 28,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: p.$4.withValues(alpha: 0.18),
+                          ),
+                          child: Icon(p.$5, size: 17, color: p.$4),
+                        ),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                p.$1,
+                                style: const TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(p.$2, style: soft),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Text(
+                          p.$3,
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 
@@ -737,15 +1181,12 @@ class _HowItWorks extends StatelessWidget {
     final phone = context.isPhone;
     final items = [
       for (var i = 0; i < _steps.length; i++)
-        Reveal(
-          delay: Duration(milliseconds: 120 * i),
-          child: _Step(
-            n: i + 1,
-            icon: _steps[i].$1,
-            title: _steps[i].$2,
-            body: _steps[i].$3,
-            color: _steps[i].$4,
-          ),
+        _Step(
+          n: i + 1,
+          icon: _steps[i].$1,
+          title: _steps[i].$2,
+          body: _steps[i].$3,
+          color: _steps[i].$4,
         ),
     ];
     if (phone) {
@@ -760,6 +1201,151 @@ class _HowItWorks extends StatelessWidget {
           if (i > 0) const SizedBox(width: 48),
           Expanded(child: items[i]),
         ],
+      ],
+    );
+  }
+}
+
+class _AlsoInside extends StatelessWidget {
+  const _AlsoInside();
+
+  @override
+  Widget build(BuildContext context) => const Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Expanded(
+        child: _Step(
+          icon: Icons.translate_rounded,
+          title: 'Any subject, any language',
+          body:
+              'Type a question and AI drafts its rubric. Teachers can edit it '
+              'before students see it.',
+          color: VD.orange,
+        ),
+      ),
+      SizedBox(width: 48),
+      Expanded(
+        child: _Step(
+          icon: Icons.library_books_outlined,
+          title: 'Whole answer sheets',
+          body:
+              'Scan a full exam. Each answer is found, read and graded against '
+              'its own rubric, with a total at the end.',
+          color: VD.yellow,
+        ),
+      ),
+      SizedBox(width: 48),
+      Expanded(
+        child: _Step(
+          icon: Icons.insights_rounded,
+          title: 'Class dashboard',
+          body:
+              'Scores, answers to review, and the ideas the class is weakest '
+              'on, in one place.',
+          color: VD.teal,
+        ),
+      ),
+    ],
+  );
+}
+
+/// Who built VivDuck, how to reach them, and what it is built with.
+class _Maker extends StatelessWidget {
+  const _Maker();
+
+  /// Public links only: everyone who opens the site sees these.
+  static const _links = [
+    (Icons.code_rounded, 'GitHub', 'https://github.com/Shivamkrmehta06'),
+  ];
+
+  static const _parts = [
+    (Icons.devices_rounded, 'App', 'Flutter, for web, Android and iOS'),
+    (Icons.dns_outlined, 'Server', 'Node.js and Express, with Postgres'),
+    (Icons.auto_awesome_outlined, 'Reading answers', 'Google Gemini'),
+    (Icons.water_rounded, 'The pond', 'Three.js, and a hand-drawn duck'),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final soft = context.text.titleMedium?.copyWith(
+      color: context.inkSoft,
+      fontWeight: FontWeight.w500,
+      height: 1.6,
+    );
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+          flex: 5,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const _SectionHeader(
+                eyebrow: 'Who built it',
+                title: 'Shivam Kumar Mehta',
+                color: VD.teal,
+              ),
+              const SizedBox(height: 16),
+              Text('Designed and built VivDuck.', style: soft),
+              const SizedBox(height: 8),
+              Text(
+                'Questions, ideas or a bug to report? Get in touch.',
+                style: soft,
+              ),
+              const SizedBox(height: 24),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                children: [
+                  for (final (icon, label, url) in _links)
+                    OutlinedButton.icon(
+                      onPressed: () => launchUrl(Uri.parse(url)),
+                      icon: Icon(icon),
+                      label: Text(label),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 48),
+        Expanded(
+          flex: 6,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const _SectionHeader(
+                eyebrow: 'Under the hood',
+                title: 'What it is built with',
+              ),
+              const SizedBox(height: 20),
+              for (final (icon, name, what) in _parts)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  child: Row(
+                    children: [
+                      Icon(icon, size: 22, color: VD.orange),
+                      const SizedBox(width: 16),
+                      SizedBox(
+                        width: 150,
+                        child: Text(name, style: context.text.titleMedium),
+                      ),
+                      Expanded(
+                        child: Text(
+                          what,
+                          style: TextStyle(
+                            color: context.inkSoft,
+                            fontSize: 15,
+                            height: 1.5,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
       ],
     );
   }

@@ -1,0 +1,782 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VivDuck 2.5D pond</title>
+<!--
+  The VivDuck mascot as a 2.5D animation: flat drawing, real depth.
+  Every part of the duck has a place in space, so it can turn and swim nearer
+  or further, but it is still painted as the same drawn duck. No libraries and
+  no downloads: open this file in a browser.
+
+  Move the cursor: the duck swims there. Click the duck: it leaps and quacks.
+  Click the water: rings. ?day=1 starts in daylight.
+-->
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1022; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  button {
+    position: fixed; right: 20px; bottom: 20px; padding: 12px 18px; border: 0; border-radius: 999px;
+    font: 700 14px system-ui, sans-serif; color: #111827; background: #f5b83d; cursor: pointer;
+  }
+  button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<canvas id="pond" role="img" aria-label="A yellow rubber duck swimming on a pond"></canvas>
+<button id="sky" type="button">Bring the sun</button>
+<script>
+'use strict';
+const canvas = document.getElementById('pond');
+const g = canvas.getContext('2d');
+const CALM = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const { PI, sin, cos, abs, min, max, hypot, atan2, sqrt } = Math;
+const TAU = PI * 2;
+const clamp = (v, a, b) => min(b, max(a, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const ease = (v, a, b) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const turnTo = (from, to) => atan2(sin(to - from), cos(to - from));
+const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+let day = new URLSearchParams(location.search).get('day') === '1' ? 1 : 0;
+let wantDay = day;
+/** A colour between its night and day versions. */
+const tint = (night, sun, alpha = 1) => {
+  const [a, b] = [rgb(night), rgb(sun)];
+  return `rgba(${a.map((v, i) => Math.round(lerp(v, b[i], day))).join(',')},${alpha})`;
+};
+const fade = (ctx, x0, y0, x1, y1, stops) => {
+  const f = ctx.createLinearGradient(x0, y0, x1, y1);
+  stops.forEach(([at, c]) => f.addColorStop(at, c));
+  return f;
+};
+const glow = (ctx, x, y, r, stops) => {
+  const f = ctx.createRadialGradient(x, y, 0, x, y, r);
+  stops.forEach(([at, c]) => f.addColorStop(at, c));
+  return f;
+};
+let seed = 11;
+const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+const many = (n, make) => Array.from({ length: n }, (_, i) => make(i));
+
+// ── Space: x across, z away from you. near(z) is 1 at the front edge ───────
+let W = 1, H = 1, ratio = 1, horizon = 1, unit = 1;
+const view = { x: 0, y: 0 }; // eases after the cursor and shifts the layers
+const near = (z) => 1 / (1 + z / 260);
+const place = (x, z) => {
+  const s = near(z);
+  return { x: W / 2 + (x * unit - view.x * 46) * s, y: horizon + (H - horizon) * 1.04 * s, s: s * unit };
+};
+const unplace = (px, py) => {
+  const s = clamp((py - horizon) / ((H - horizon) * 1.04), 0.3, 0.86);
+  return { x: ((px - W / 2) / s + view.x * 46) / unit, z: 260 * (1 / s - 1) };
+};
+function fit() {
+  ratio = min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  canvas.width = W * ratio; canvas.height = H * ratio;
+  horizon = H * 0.44;
+  unit = clamp(min(W / 230, H / 185), 1.7, 6.2);
+}
+
+// ── The duck ───────────────────────────────────────────────────────────────
+const duck = { x: 0, z: 110, yaw: 0.75, speed: 0, head: 0, nod: 0, roll: 0, jump: 0, quack: 0, blink: 0, flick: 0, nextBlink: 2, nextFlick: 3, shake: 0, nextShake: 5, breath: 0 };
+const SIZE = 1.02; // against the lily pads and reeds
+const TILT = 0.3; // how far we look down on the pond
+/** Duck space to the page: u to the bill, v up, w to its side. */
+const facing = (yaw) => {
+  const [c, s] = [cos(yaw), sin(yaw)];
+  return (u, v, w = 0) => {
+    const depth = u * s + w * c;
+    return { x: -u * c + w * s, y: -v + depth * TILT, depth };
+  };
+};
+/** One smooth outline around a row of balls [u, v, radius]. */
+function chain(ctx, at, balls, steps = 12) {
+  ctx.beginPath();
+  for (let i = 0; i < balls.length - 1; i++) {
+    const [a, b, c, d] = [balls[max(0, i - 1)], balls[i], balls[i + 1], balls[min(balls.length - 1, i + 2)]];
+    for (let k = 0; k <= steps; k++) {
+      const t = k / steps;
+      const [u, v, r] = [0, 1, 2].map((n) => 0.5 * (2 * b[n] + (c[n] - a[n]) * t + (2 * a[n] - 5 * b[n] + 4 * c[n] - d[n]) * t * t + (3 * b[n] - a[n] - 3 * c[n] + d[n]) * t ** 3));
+      const p = at(u, v);
+      ctx.moveTo(p.x + max(0.3, r), p.y);
+      ctx.arc(p.x, p.y, max(0.3, r), 0, TAU);
+    }
+  }
+}
+function smooth(ctx, points) {
+  ctx.beginPath();
+  const mid = (a, b) => [(a.x + b.x) / 2, (a.y + b.y) / 2];
+  ctx.moveTo(...mid(points[points.length - 1], points[0]));
+  points.forEach((p, i) => ctx.quadraticCurveTo(p.x, p.y, ...mid(p, points[(i + 1) % points.length])));
+  ctx.closePath();
+}
+const WATERLINE = -9;
+const BODY = [[-44, 21, 1.2], [-36, 12, 6], [-22, 3, 15], [-2, 0, 19.5], [15, 1, 19], [22, 3, 16]];
+const WING = [[10, 2], [6, 10], [-6, 12], [-18, 9], [-31, 8], [-25, 0], [-14, -7], [0, -8]];
+
+/** Paints the duck around its own middle; 1 unit is 1 pixel here. */
+function paintDuck(ctx, t) {
+  const body = facing(duck.yaw);
+  const headYaw = duck.yaw + duck.head;
+  const air = sin(duck.jump * PI);
+  const swing = duck.shake * sin(t * 34) * 3.2;
+  const at = (u, v, w = 0) => body(u, v * (1 + duck.breath * 0.02), w + (u < -20 ? swing * ((-u - 20) / 20) : 0));
+  const light = -9; // the light comes from the upper left
+
+  const wing = (side) => {
+    const lift = air * (0.55 + 0.45 * sin(t * 30));
+    const outline = (k) => WING.map(([u, v]) => {
+      const [uu, vv] = [lerp(8, u, k), lerp(4, v, k)];
+      const back = clamp((8 - uu) / 39, 0, 1);
+      return at(uu, vv + lift * back * 24, side * (22.5 - back * back * 9 + lift * back * 16));
+    });
+    // Three layers of feathers, each a little paler than the one it lies on.
+    [[1, '#e9a112', '#c97f0a'], [0.76, '#f3b122', '#d9930f'], [0.5, '#fcc63f', '#eaa81f']].forEach(([k, top, low]) => {
+      const points = outline(k);
+      const ys = points.map((p) => p.y);
+      ctx.save();
+      ctx.shadowColor = 'rgba(120,62,0,0.38)';
+      ctx.shadowBlur = 3 * ctx.getTransform().a;
+      ctx.shadowOffsetY = 1 * ctx.getTransform().a;
+      smooth(ctx, points);
+      ctx.fillStyle = fade(ctx, 0, min(...ys), 0, max(...ys), [[0, top], [1, low]]);
+      ctx.fill();
+      ctx.restore();
+    });
+  };
+  // Nothing may switch on or off as the duck turns, so whatever changes sides
+  // is painted behind and in front, and the front copy fades in.
+  const through = (alpha, paint) => {
+    if (alpha <= 0) return;
+    const was = ctx.globalAlpha;
+    ctx.globalAlpha = was * alpha;
+    paint();
+    ctx.globalAlpha = was;
+  };
+  const aside = cos(duck.yaw);
+
+  const paintBody = () => {
+    chain(ctx, at, BODY);
+    ctx.fillStyle = fade(ctx, 0, -24, 0, 24, [[0, '#ffe07a'], [0.4, '#f9c443'], [0.78, '#eea31a'], [1, '#c87a0c']]);
+    ctx.fill();
+    ctx.save();
+    ctx.clip();
+    const chest = at(13, 8, aside * 6);
+    ctx.fillStyle = glow(ctx, chest.x + light * 0.5, chest.y - 2, 24, [[0, 'rgba(255,240,175,0.75)'], [1, 'rgba(255,230,140,0)']]);
+    ctx.fillRect(-60, -60, 120, 120);
+    // Shade under the head, and the pond's colour thrown back up at the belly.
+    const under = at(16, 15);
+    ctx.fillStyle = glow(ctx, under.x + 2, under.y + 1, 19, [[0, 'rgba(190,105,0,0.42)'], [1, 'rgba(190,105,0,0)']]);
+    ctx.fillRect(-60, -60, 120, 120);
+    ctx.fillStyle = fade(ctx, 0, 4, 0, 20, [[0, 'rgba(20,150,145,0)'], [1, tint('#1a7f8c', '#2fb5aa', 0.5)]]);
+    ctx.fillRect(-60, 0, 120, 40);
+    ctx.restore();
+    for (const side of [-1, 1]) through(ease(side * aside, 0, 0.4), () => wing(side));
+  };
+
+  const paintHead = () => {
+    const h = at(17, 32);
+    const turned = facing(headYaw);
+    const R = 20;
+    /** A spot on the head's surface, and how squarely it faces us. */
+    const on = (u, v, w, r = R) => {
+      const k = r / hypot(u, v, w);
+      const p = turned(u * k, v * k, w * k);
+      return { x: p.x, y: p.y, front: p.depth / r + (v * k / r) * TILT };
+    };
+    ctx.save();
+    ctx.translate(h.x, h.y);
+    ctx.rotate(-cos(headYaw) * duck.nod + duck.roll);
+
+    const open = (duck.quack > 0 ? abs(sin(duck.quack * PI * 3)) * 7 : 0) + air * 3 + 0.6;
+    const bill = () => {
+      const c = abs(cos(headYaw));
+      const s = abs(sin(headYaw));
+      const plate = (upper, from, to, color, grow = 0) => {
+        ctx.beginPath();
+        for (let i = 0; i <= 16; i++) {
+          const k = i / 16;
+          const wide = lerp(6.2, 8, ease(k, 0.2, 0.8)) * sqrt(max(0.02, 1 - max(0, (k - 0.6) / 0.42) ** 2)) * (upper ? 1 : 0.85);
+          const tall = (upper ? lerp(4.6, 1.5, ease(k, 0, 0.75)) : 1.7) + wide * s * 0.12;
+          const p = turned(lerp(from, to, k), (upper ? -3.4 - k * 1.6 + k * k * 1.8 : -6 - k * open) + 0);
+          const wideNow = hypot(wide * s, 2.2 * c);
+          ctx.moveTo(p.x + wideNow + grow, p.y);
+          ctx.ellipse(p.x, p.y, wideNow + grow, tall + grow, 0, 0, TAU);
+        }
+        ctx.fillStyle = color;
+        ctx.fill();
+      };
+      const tip = turned(24, -5);
+      plate(false, 15, 29, '#b9480f');
+      if (open > 2) plate(false, 15, 26, '#7c2413', -0.9);
+      plate(true, 15, 32.5, fade(ctx, 0, tip.y - 6, 0, tip.y + 5, [[0, '#ff9a4d'], [0.45, '#ee7230'], [1, '#c94f14']]));
+      for (const side of [-1, 1]) {
+        const n = turned(23, -1.6, side * 2.6);
+        const seen = ease(n.depth - turned(23, -1.6).depth, -2.4, -0.4);
+        ctx.beginPath();
+        ctx.ellipse(n.x, n.y, 0.55 + c * 0.5, 0.55, 0, 0, TAU);
+        ctx.fillStyle = `rgba(110,34,0,${0.7 * seen})`;
+        ctx.fill();
+      }
+      const shine = turned(22, -0.9, cos(headYaw) * 1.5);
+      ctx.beginPath();
+      ctx.ellipse(shine.x - 0.6, shine.y - 0.6, 1.2 + c * 2, 0.8, -cos(headYaw) * 0.25, 0, TAU);
+      ctx.fillStyle = 'rgba(255,255,255,0.45)';
+      ctx.fill();
+    };
+    bill();
+
+    // The tuft, rooted on the crown.
+    const root = on(-0.05, 1, 0, R - 1);
+    const sway = sin(t * 2.4) * 1.2 - duck.speed * 0.05;
+    const wisp = turned(-8 + sway, R + 7, 1.5);
+    const bend = turned(1, R + 7, 0);
+    ctx.beginPath();
+    ctx.moveTo(root.x, root.y);
+    ctx.quadraticCurveTo(bend.x, bend.y, wisp.x, wisp.y);
+    ctx.lineWidth = 2.8; ctx.lineCap = 'round'; ctx.strokeStyle = '#eda41c';
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.ellipse(0, 0, R, R * 0.985, 0, 0, TAU);
+    ctx.fillStyle = glow(ctx, light * 0.7, light * 0.9, R * 1.75, [[0, '#ffeb9c'], [0.38, '#fdcf55'], [0.72, '#f3ae28'], [1, '#d5860f']]);
+    ctx.fill();
+    ctx.save();
+    ctx.clip();
+    for (const side of [-1, 1]) { // cheeks
+      const p = on(0.72, -0.34, side * 0.62);
+      if (p.front <= 0) continue;
+      ctx.fillStyle = glow(ctx, p.x, p.y, 5.5, [[0, `rgba(255,120,86,${0.55 * ease(p.front, 0, 0.35)})`], [1, 'rgba(255,120,86,0)']]);
+      ctx.fillRect(p.x - 6, p.y - 6, 12, 12);
+    }
+    // Rim light from the sky on the shaded side.
+    ctx.beginPath();
+    ctx.arc(-1.8, -0.6, R + 0.4, -1.0, 0.9);
+    ctx.lineWidth = 2; ctx.strokeStyle = tint('#9fc4ff', '#fff6cf', 0.38);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(-8.5, -12.5, 4.8, 2.7, -0.6, 0, TAU);
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.fill();
+    ctx.restore();
+
+    // Eyes sit on the curve of the head and narrow as they turn away.
+    const happy = air > 0.12;
+    const eyes = [-1, 1].map((side) => on(0.48, 0.25, side * 0.77, R * 0.93)).filter((p) => p.front > 0.06).sort((a, b) => a.front - b.front);
+    for (const p of eyes) through(ease(p.front, 0.06, 0.3), () => {
+      const squeeze = ease(p.front, 0, 0.55);
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.scale(max(0.3, squeeze), 1);
+      if (happy) {
+        ctx.beginPath();
+        ctx.arc(0, 2, 4, PI + 0.3, -0.3);
+        ctx.lineWidth = 2.5; ctx.strokeStyle = '#111827';
+        ctx.stroke();
+      } else {
+        ctx.scale(1, max(0.07, 1 - duck.blink));
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 5, 5.9, 0, 0, TAU);
+        ctx.fillStyle = fade(ctx, 0, -6, 0, 6, [[0, '#dfe6ee'], [0.35, '#ffffff']]);
+        ctx.fill();
+        ctx.lineWidth = 0.7; ctx.strokeStyle = 'rgba(90,50,0,0.45)';
+        ctx.stroke();
+        ctx.save();
+        ctx.clip();
+        const gaze = duck.gaze ?? { x: 0, y: 0 };
+        const [x, y] = [gaze.x * 1.7, gaze.y * 1.9];
+        ctx.beginPath();
+        ctx.arc(x, y, 3.6, 0, TAU);
+        ctx.fillStyle = '#111827';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(x - 1.2, y - 1.4, 1.3, 0, TAU);
+        ctx.arc(x + 1.3, y + 1.4, 0.6, 0, TAU);
+        ctx.fillStyle = '#fff';
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.restore();
+    });
+    through(ease(sin(headYaw), -0.35, 0.05), bill);
+    ctx.restore();
+  };
+
+  // Facing away, the tail is nearer to us than the head.
+  // Seen from behind, the tail stands out in front of the back.
+  const paintTail = () => {
+    const px = ctx.getTransform().a;
+    ctx.save();
+    ctx.shadowColor = 'rgba(120,62,0,0.45)';
+    ctx.shadowBlur = 5 * px;
+    ctx.shadowOffsetY = 1.5 * px;
+    chain(ctx, at, [[-44, 21, 1.6], [-37, 14, 6], [-29, 8, 9]]);
+    ctx.fillStyle = fade(ctx, 0, -14, 0, 14, [[0, '#ffe07a'], [0.5, '#f9c443'], [1, '#e79c17']]);
+    ctx.fill();
+    ctx.restore();
+  };
+  wing(-1);
+  wing(1);
+  paintBody();
+  paintHead();
+  const behind = -sin(duck.yaw);
+  through(ease(behind, 0.15, 0.85), paintBody);
+  through(ease(behind, 0.45, 0.95), paintTail);
+}
+
+/** Where the hull meets the water, as an ellipse on the page. */
+const hull = () => {
+  const [c, s] = [cos(duck.yaw), sin(duck.yaw)];
+  return { a: hypot(33 * c, 18 * s), b: TILT * hypot(33 * s, 18 * c), x: 2.5 * c, y: -2.5 * s * TILT };
+};
+const stamp = document.createElement('canvas');
+const ink = stamp.getContext('2d');
+const BOX = { w: 150, up: 96, down: 30 };
+
+function drawDuck(t) {
+  const p = place(duck.x, duck.z);
+  const k = p.s * SIZE;
+  const px = k * ratio;
+  const air = sin(duck.jump * PI);
+  const bob = sin(t * 2.1) * 1.1 + sin(t * 1.3 + 1) * 0.6;
+  const rise = air * 30;
+  const roll = sin(t * 1.6) * 0.022 + (duck.lean ?? 0);
+  const ring = hull();
+  // Painted once, used twice: upright, and broken up as the reflection.
+  const [sw, sh] = [Math.ceil(BOX.w * px), Math.ceil((BOX.up + BOX.down) * px)];
+  if (stamp.width !== sw || stamp.height !== sh) { stamp.width = sw; stamp.height = sh; }
+  ink.setTransform(1, 0, 0, 1, 0, 0);
+  ink.clearRect(0, 0, sw, sh);
+  ink.setTransform(px, 0, 0, px, sw / 2, BOX.up * px);
+  ink.save();
+  // Hide what is under water. In a leap the duck rises out of this line.
+  ink.beginPath();
+  ink.rect(-BOX.w / 2, -BOX.up, BOX.w, BOX.up + ring.y + rise);
+  ink.ellipse(ring.x, ring.y + rise, ring.a + 2, ring.b + 1, 0, 0, PI);
+  ink.clip();
+  const dip = (at) => max(0, 1 - abs(duck.jump - at) / 0.1);
+  const squash = 1 + air * 0.05 - (dip(0.1) + dip(0.9)) * 0.1;
+  ink.translate(0, WATERLINE + bob * (1 - air));
+  ink.rotate(roll - cos(duck.yaw) * -air * 0.16);
+  ink.scale(2 - squash, squash);
+  paintDuck(ink, t);
+  ink.restore();
+
+  // Reflection: thin slices, shifted more the further they are from the hull.
+  const slices = 90;
+  const keel = air * 14; // in the air the underside shows too
+  const span = BOX.up + keel;
+  for (let i = 0; i < slices; i++) {
+    const [a, b] = [i / slices, (i + 1) / slices];
+    // Whole pixels, so slices neither overlap nor leave gaps.
+    const edge = (q) => Math.round((p.y + (ring.y + ring.b * 0.5 + (q * span - keel + rise * 1.6) * 0.8) * k) * ratio) / ratio;
+    const y = edge(a);
+    const shift = (sin(a * 26 - t * 3.4) * 1.2 + sin(a * 11 + t * 2.1) * 1.6) * (0.3 + a * 2.2) * k;
+    g.globalAlpha = lerp(0.5, 0.05, a) * (1 - air * 0.4);
+    g.drawImage(stamp, 0, span * (1 - b) * px, sw, span * (b - a) * px, p.x - (BOX.w / 2) * k + shift, y, BOX.w * k, edge(b) - y);
+  }
+  g.globalAlpha = 1;
+
+  // Contact: a dark pool close in, then a bright lip of water round the hull.
+  g.save();
+  g.translate(p.x + ring.x * k, p.y + ring.y * k);
+  g.scale(1, ring.b / ring.a);
+  const r = ring.a * k;
+  g.fillStyle = glow(g, 0, 0, r * 1.5, [[0, 'rgba(2,18,26,0.6)'], [0.6, 'rgba(2,18,26,0.45)'], [1, 'rgba(2,18,26,0)']]);
+  g.globalAlpha = 1 - air * 0.6;
+  g.fillRect(-r * 1.5, -r * 1.5, r * 3, r * 3);
+  g.restore();
+  g.globalAlpha = 1;
+  g.drawImage(stamp, p.x - (BOX.w / 2) * k, p.y - (BOX.up + rise) * k, BOX.w * k, (BOX.up + BOX.down) * k);
+  const afloat = 1 - ease(air, 0, 0.3);
+  if (afloat > 0) {
+    g.lineCap = 'round';
+    for (const [grow, alpha, wide] of [[2, 0.75, 1.3], [7, 0.3, 1]]) {
+      g.beginPath();
+      for (let i = 0; i <= 40; i++) {
+        const a = lerp(-0.12, PI + 0.12, i / 40);
+        const wave = sin(a * 9 + t * 2.6 + grow) * 0.5 + bob * 0.3;
+        g.lineTo(p.x + (ring.x + cos(a) * (ring.a + grow + wave)) * k, p.y + (ring.y + sin(a) * (ring.b + grow * 0.42) + wave * 0.5) * k);
+      }
+      g.lineWidth = wide * k;
+      g.strokeStyle = tint('#bfeef0', '#ffffff', alpha * afloat);
+      g.stroke();
+    }
+  }
+  duck.screen = { x: p.x, y: p.y - (28 + rise) * k, r: 44 * k, k, top: p.y - (64 + rise) * k };
+}
+
+// ── The pond around it ─────────────────────────────────────────────────────
+const stars = many(110, () => ({ x: rnd(), y: rnd() ** 1.3, r: 0.5 + rnd() * 1.2, p: rnd() * 9 }));
+const glints = many(150, () => ({ x: (rnd() - 0.5) * 2, z: rnd(), p: rnd() * 9, w: 0.5 + rnd() }));
+const flies = many(26, () => ({ x: (rnd() - 0.5) * 420, z: 20 + rnd() * 330, y: 12 + rnd() * 60, p: rnd() * 9, v: 0.3 + rnd() * 0.5 }));
+const pads = [[-96, 190, 15, 1], [-72, 225, 10, 0], [92, 150, 14, 1], [118, 178, 11, 0], [-58, 30, 12, 0], [74, 34, 15, 1], [26, 300, 12, 1], [-160, 300, 14, 0], [170, 320, 13, 1]]
+  .map(([x, z, r, flower]) => ({ x, z, r, flower, p: rnd() * 9, dip: 0 }));
+const reeds = [[-142, 150, 9], [-120, 260, 8], [140, 110, 8], [172, 230, 9], [60, 380, 7], [-40, 420, 7]].map(([x, z, n]) => ({
+  x, z, blades: many(n, () => ({ dx: (rnd() - 0.5) * 26, h: 34 + rnd() * 34, lean: (rnd() - 0.5) * 16, p: rnd() * 6, head: rnd() > 0.45 })),
+}));
+const frontReeds = [-1, 1].map((side) => many(9, (i) => ({ side, dx: i * 24 + rnd() * 14, h: 0.24 + rnd() * 0.26 - i * 0.018, lean: rnd() * 50 - 10, p: rnd() * 6, head: rnd() > 0.5 })));
+const rings = [], drops = [], wake = [];
+const ringAt = (x, z, power = 1) => { rings.push({ x, z, age: 0, power }); if (rings.length > 40) rings.shift(); };
+
+function drawSky(t) {
+  g.fillStyle = fade(g, 0, 0, 0, horizon, [[0, tint('#0b1022', '#8fd3ee')], [0.6, tint('#1a2850', '#c9ecf3')], [1, tint('#3d5480', '#fff1cf')]]);
+  g.fillRect(0, 0, W, horizon + 2);
+  for (const s of stars) {
+    g.globalAlpha = (1 - day) * (0.3 + 0.6 * (sin(t * 1.5 + s.p * 7) * 0.5 + 0.5));
+    g.fillStyle = '#fff';
+    g.beginPath(); g.arc(s.x * W - view.x * 4, s.y * horizon * 0.85, s.r, 0, TAU); g.fill();
+  }
+  g.globalAlpha = 1;
+  const [x, y, r] = [W * 0.74 - view.x * 8, horizon * 0.36 - view.y * 4, clamp(min(W, H) * 0.055, 26, 50)];
+  g.fillStyle = glow(g, x, y, r * 7, [[0, tint('#dde6ff', '#ffd45c', 0.42)], [0.3, tint('#a9bdf5', '#ffdf85', 0.16)], [1, tint('#a9bdf5', '#ffdf85', 0)]]);
+  g.fillRect(x - r * 7, y - r * 7, r * 14, r * 14);
+  g.fillStyle = glow(g, x - r * 0.3, y - r * 0.3, r * 1.5, [[0, tint('#ffffff', '#fff6c8')], [1, tint('#c8d3f4', '#ffc63a')]]);
+  g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill();
+  g.globalAlpha = 0.2 * (1 - day);
+  g.fillStyle = '#8796c4';
+  for (const [dx, dy, k] of [[0.3, -0.2, 0.2], [-0.2, 0.35, 0.26], [0.35, 0.42, 0.13]]) { g.beginPath(); g.arc(x + dx * r, y + dy * r, k * r, 0, TAU); g.fill(); }
+  g.globalAlpha = 1;
+  // Clouds, each layer at its own speed.
+  for (let i = 0; i < 5; i++) {
+    const size = (0.8 + (i % 3) * 0.4) * clamp(W / 1000, 0.6, 1.3);
+    const cx = ((t * (5 + i * 2.4) + i * 377) % (W + 360)) - 180 - view.x * (6 + i * 3);
+    const cy = horizon * (0.16 + ((i * 0.37) % 0.5));
+    g.fillStyle = fade(g, 0, cy - 30 * size, 0, cy + 24 * size, [[0, tint('#5a6c9c', '#ffffff', lerp(0.3, 0.95, day))], [1, tint('#33436f', '#dcecf2', lerp(0.12, 0.8, day))]]);
+    g.beginPath();
+    for (const [dx, dy, rr] of [[-34, 6, 16], [-12, -4, 24], [16, -8, 28], [42, 4, 19]]) { g.moveTo(cx + (dx + rr) * size, cy + dy * size); g.arc(cx + dx * size, cy + dy * size, rr * size, 0, TAU); }
+    g.fill();
+  }
+}
+
+function drawHills() {
+  const ridge = (shift, height, k, p, low, high, trees) => {
+    g.beginPath();
+    g.moveTo(0, horizon + 2);
+    for (let x = 0; x <= W + 8; x += trees ? 5 : 10) {
+      const q = (x + view.x * shift) / k + p;
+      let y = (sin(q) * 0.5 + sin(q * 2.3 + 1) * 0.28 + 0.9) * height;
+      if (trees) y += (abs(sin(q * 9.1)) * 0.5 + abs(sin(q * 17.3 + 2)) * 0.35) * height * 0.55;
+      g.lineTo(x, horizon - y);
+    }
+    g.lineTo(W + 8, horizon + 2);
+    g.fillStyle = fade(g, 0, horizon - height * 2, 0, horizon, [[0, high], [1, low]]);
+    g.fill();
+  };
+  ridge(10, H * 0.085, 210, 1, tint('#41588a', '#d6eee2'), tint('#2a3b68', '#a6d3cf'));
+  ridge(18, H * 0.05, 150, 4, tint('#2f4a70', '#b9e2c0'), tint('#1b2f52', '#7fc0a0'));
+  ridge(28, H * 0.026, 90, 2, tint('#16324a', '#6fb985'), tint('#0e2438', '#4c9c6c'), true);
+}
+
+function drawWater(t) {
+  g.fillStyle = fade(g, 0, horizon, 0, H, [[0, tint('#4a679a', '#d5f1ea')], [0.1, tint('#274a72', '#8ddbd2')], [0.42, tint('#15415a', '#3fb5ae')], [1, tint('#08202c', '#0e7f7d')]]);
+  g.fillRect(0, horizon, W, H - horizon);
+  // Swells: bands that get taller and quicker towards us.
+  for (let i = 0; i < 13; i++) {
+    const s = 0.05 * 1.27 ** i;
+    const y = horizon + (H - horizon) * s;
+    if (y > H) break;
+    g.beginPath();
+    for (let x = 0; x <= W + 12; x += 12) {
+      const q = (x - W / 2 + view.x * 46 * s) / (s * unit);
+      g.lineTo(x, y + (sin(q * 0.035 + t * 0.9 + i * 1.9) + sin(q * 0.071 - t * 0.7 + i) * 0.5) * s * unit * 1.5);
+    }
+    g.lineTo(W + 12, y + s * 90); g.lineTo(0, y + s * 90);
+    g.fillStyle = fade(g, 0, y - s * 8, 0, y + s * 90, [[0, tint('#8fd6e6', '#ffffff', 0.13)], [1, tint('#8fd6e6', '#ffffff', 0)]]);
+    g.fill();
+  }
+  // The moon's or sun's path on the water.
+  g.lineCap = 'round';
+  const moon = W * 0.74 - view.x * 8;
+  for (const q of glints) {
+    const s = 0.03 + q.z ** 1.8 * 0.97;
+    const a = (sin(t * 2.2 + q.p * 5) * 0.5 + 0.5) ** 2;
+    const inPath = q.p > 3.6;
+    const x = inPath ? moon + q.x * (26 + s * 90) : W / 2 + q.x * W * 0.6 - view.x * 46 * s;
+    const y = horizon + (H - horizon) * s;
+    const w = (inPath ? 12 : 9) * q.w * (0.4 + s * 1.6);
+    g.lineWidth = 1 + s * 2;
+    g.strokeStyle = tint('#e4ecff', '#fffbe0', a * (inPath ? 0.6 * (1 - s * 0.55) : 0.2));
+    g.beginPath(); g.moveTo(x - w * a, y); g.lineTo(x + w * a, y); g.stroke();
+  }
+}
+
+function drawRings() {
+  for (const r of rings) for (let i = 0; i < 3; i++) {
+    const a = r.age / 2.4 - i * 0.13;
+    if (a <= 0 || a >= 1) continue;
+    const p = place(r.x, r.z);
+    const size = (3 + a * 44 * r.power) * p.s * 0.6;
+    g.beginPath();
+    g.ellipse(p.x, p.y, size, size * TILT, 0, 0, TAU);
+    g.lineWidth = lerp(2.6, 0.6, a) * p.s * 0.3;
+    g.strokeStyle = tint('#c9f2f4', '#ffffff', (1 - a) * 0.6);
+    g.stroke();
+  }
+}
+
+function drawWake() {
+  for (const side of [-1, 1]) for (let i = 1; i < wake.length; i++) {
+    const [a, b] = [wake[i - 1], wake[i]];
+    const edge = (w, k) => { const o = (15 + w.age * 13) * side * k; return place(w.x + w.nx * o, w.z + w.nz * o); };
+    const left = 1 - b.age / 3.2;
+    if (left <= 0) continue;
+    for (const [k, alpha, wide] of [[1, 0.55, 1.5], [0.45, 0.25, 1]]) {
+      const [p, q] = [edge(a, k), edge(b, k)];
+      g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(q.x, q.y);
+      g.lineWidth = max(0.5, wide * left * q.s * 0.6);
+      g.strokeStyle = tint('#c9f2f4', '#ffffff', left * alpha * b.power);
+      g.stroke();
+    }
+  }
+}
+
+function drawPad(pad, t) {
+  const p = place(pad.x + sin(t * 0.3 + pad.p) * 3, pad.z);
+  const k = p.s * 0.62;
+  g.save();
+  g.translate(p.x, p.y + (sin(t * 1.4 + pad.p) * 0.7 + pad.dip * 2) * k);
+  g.scale(k, k);
+  const leaf = (dy, color) => {
+    g.save();
+    g.translate(0, dy); g.scale(1, 0.34); g.rotate(sin(t * 0.4 + pad.p) * 0.12 + pad.p);
+    g.beginPath(); g.moveTo(0, 0); g.arc(0, 0, pad.r, 0.25, TAU - 0.25); g.closePath();
+    g.fillStyle = color; g.fill();
+    return () => g.restore();
+  };
+  leaf(3, 'rgba(2,20,26,0.35)')();
+  leaf(1.1, tint('#163f31', '#2f8a4a'))();
+  const done = leaf(0, glow(g, -3, -4, pad.r * 1.3, [[0, tint('#4c9c6c', '#9be08a')], [1, tint('#256349', '#4fb45c')]]));
+  g.strokeStyle = tint('#6fb98a', '#c6f2b0', 0.45); g.lineWidth = 0.7;
+  for (let i = 1; i < 8; i++) { const a = 0.25 + (i / 8) * (TAU - 0.5); g.beginPath(); g.moveTo(0, 0); g.lineTo(cos(a) * pad.r * 0.85, sin(a) * pad.r * 0.85); g.stroke(); }
+  done();
+  if (pad.flower) {
+    if (day < 1) { g.globalAlpha = 1 - day; g.fillStyle = glow(g, 0, -5, 20, [[0, 'rgba(255,180,205,0.4)'], [1, 'rgba(255,180,205,0)']]); g.fillRect(-20, -25, 40, 40); g.globalAlpha = 1; }
+    for (const [n, len, wide, dark] of [[7, 8.5, 2.5, 1], [5, 6.8, 2.3, 0]]) for (let i = 0; i < n; i++) {
+      const a = lerp(-1.25, 1.25, i / (n - 1));
+      g.save();
+      g.translate(0, -1.5); g.rotate(a);
+      g.beginPath(); g.moveTo(0, 0); g.quadraticCurveTo(-wide, -len * 0.55, 0, -len); g.quadraticCurveTo(wide, -len * 0.55, 0, 0);
+      g.fillStyle = fade(g, 0, 0, 0, -len, dark ? [[0, '#d95f93'], [1, '#ff9ec4']] : [[0, '#ffb3d0'], [1, '#ffe6ef']]);
+      g.fill();
+      g.restore();
+    }
+    g.fillStyle = '#f5b83d'; g.beginPath(); g.ellipse(0, -2.6, 2, 1.3, 0, 0, TAU); g.fill();
+  }
+  g.restore();
+}
+
+function blade(x, y, h, lean, wide, color, head) {
+  g.beginPath();
+  g.moveTo(x - wide, y);
+  g.quadraticCurveTo(x + lean * 0.2 - wide * 0.6, y - h * 0.6, x + lean, y - h);
+  g.quadraticCurveTo(x + lean * 0.2 + wide * 0.8, y - h * 0.55, x + wide, y);
+  g.fillStyle = color; g.fill();
+  if (!head) return;
+  g.save();
+  g.translate(x + lean * 0.86, y - h * 0.94); g.rotate(lean / h);
+  g.beginPath(); g.ellipse(0, 0, wide * 1.15, h * 0.1, 0, 0, TAU);
+  g.fillStyle = head; g.fill();
+  g.restore();
+}
+function drawReeds(bush, t) {
+  const p = place(bush.x, bush.z);
+  const k = p.s * 0.62;
+  const far = clamp(bush.z / 420, 0, 1);
+  const mist = (a, b) => `color-mix(in srgb, ${a}, ${b} ${Math.round(far * 55)}%)`;
+  const color = mist(tint('#1d5a48', '#3f9a55'), tint('#41588a', '#d6eee2'));
+  const head = mist(tint('#4a3325', '#8a5a34'), tint('#41588a', '#d6eee2'));
+  for (const b of bush.blades) {
+    const sway = sin(t * 1.1 + b.p + bush.x) * 3;
+    g.globalAlpha = 0.2;
+    blade(p.x + b.dx * k, p.y, -b.h * 0.6 * k, (b.lean + sway * 2) * k, 1.5 * k, color);
+    g.globalAlpha = 1;
+    blade(p.x + b.dx * k, p.y, b.h * k, (b.lean + sway) * k, 1.5 * k, color, b.head && head);
+  }
+}
+
+function drawFront(t) {
+  // Closest layer: dark reeds that slide the most, which is what sells depth.
+  const size = clamp(W / 1200, 0.5, 1.2);
+  for (const group of frontReeds) for (const b of group) {
+    const x = (b.side < 0 ? -14 + b.dx * size : W + 14 - b.dx * size) - view.x * 90;
+    blade(x, H + 12, b.h * H * (1 + view.y * 0.06), (-b.side * b.lean + sin(t * 0.9 + b.p) * 12) * size, 7 * size, tint('#04121a', '#12604a'), b.head && tint('#0c1214', '#5a3a22'));
+  }
+  g.fillStyle = glow(g, W / 2, H * 0.5, max(W, H) * 0.75, [[0.55, 'rgba(0,0,0,0)'], [1, `rgba(3,8,20,${lerp(0.5, 0.12, day)})`]]);
+  g.fillRect(0, 0, W, H);
+}
+
+function drawFlies(t, inFront) {
+  if (day > 0.98) return;
+  for (const f of flies) {
+    if (f.z < duck.z !== inFront) continue;
+    const p = place(f.x + sin(t * f.v + f.p) * 24, f.z + cos(t * f.v * 0.7 + f.p) * 14);
+    const y = p.y - (f.y + sin(t * f.v * 1.7 + f.p * 2) * 9) * p.s * 0.6;
+    const on = max(0, sin(t * 1.4 + f.p * 4)) * (1 - day);
+    const r = 11 * p.s * 0.5;
+    g.globalAlpha = on;
+    g.fillStyle = glow(g, p.x, y, r, [[0, '#fffbd0'], [0.14, 'rgba(255,226,110,0.9)'], [1, 'rgba(255,205,70,0)']]);
+    g.fillRect(p.x - r, y - r, r * 2, r * 2);
+  }
+  g.globalAlpha = 1;
+}
+
+function drawDrops() {
+  for (const d of drops) {
+    const p = place(d.x, d.z);
+    g.beginPath(); g.arc(p.x, p.y - d.y * p.s * 0.62, d.r * p.s * 0.5, 0, TAU);
+    g.fillStyle = tint('#c4f1f4', '#ffffff', 0.85); g.fill();
+  }
+}
+
+function drawQuack() {
+  if (duck.quack <= 0 || !duck.screen) return;
+  const age = 1 - duck.quack;
+  const pop = age < 0.2 ? 1 + sin(age / 0.2 * PI) * 0.15 - (1 - age / 0.2) * 0.9 : 1;
+  const { x, top, k } = duck.screen;
+  g.save();
+  g.globalAlpha = ease(duck.quack, 0, 0.2);
+  g.translate(x - cos(duck.yaw) * 44 * k, max(60, top - 2 * k));
+  g.scale(pop * clamp(k, 1, 3) * 0.95, pop * clamp(k, 1, 3) * 0.95);
+  g.beginPath(); g.roundRect(-27, -12, 54, 21, 10.5); g.moveTo(-4, 9); g.lineTo(cos(duck.yaw) * 9, 16); g.lineTo(6, 9);
+  g.fillStyle = tint('#141b2b', '#ffffff'); g.fill();
+  g.fillStyle = tint('#ff9a4d', '#d4561b');
+  g.font = '800 11px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText('Quack!', 0, -1);
+  g.restore();
+}
+
+// ── Life ───────────────────────────────────────────────────────────────────
+let clock = 0;
+const pointer = { x: 0, y: 0, last: -99 };
+const goal = { x: 0, z: 110 };
+let nextStroll = 3;
+function splash(power) {
+  for (let i = 0; i < 26 * power; i++) {
+    const a = rnd() * TAU;
+    drops.push({ x: duck.x + cos(a) * 30, z: duck.z + sin(a) * 24, y: 2, vx: cos(a) * (14 + rnd() * 26), vz: sin(a) * 20, vy: 45 + rnd() * 55 * power, r: 0.8 + rnd() * 1.5 });
+  }
+  ringAt(duck.x, duck.z, 1.5 * power);
+}
+function leap() {
+  if (duck.jump) return;
+  duck.jump = 0.001; duck.quack = 1;
+  splash(0.7);
+}
+function step(dt) {
+  clock += dt;
+  day += clamp(wantDay - day, -dt / 1.2, dt / 1.2);
+  const awake = clock - pointer.last < 5;
+  view.x += ((awake ? pointer.x / W * 2 - 1 : sin(clock * 0.2) * 0.4) - view.x) * (1 - Math.exp(-dt * 2.2));
+  view.y += ((awake ? pointer.y / H * 2 - 1 : 0) - view.y) * (1 - Math.exp(-dt * 2.2));
+  const reach = min(95, W / unit / 2 * 0.8);
+  if (awake) {
+    const p = unplace(pointer.x, pointer.y);
+    goal.x = clamp(p.x, -reach, reach); goal.z = clamp(p.z, 62, 260);
+  } else if (clock > nextStroll) {
+    nextStroll = clock + 4 + rnd() * 5;
+    goal.x = (rnd() - 0.5) * 1.5 * reach; goal.z = 70 + rnd() * 130;
+  }
+  // Swim: turn first, then pull; coast to a stop.
+  const [dx, dz] = [goal.x - duck.x, goal.z - duck.z];
+  const far = hypot(dx, dz);
+  const going = far > (duck.going ? 9 : 22);
+  duck.going = going;
+  const rest = cos(duck.yaw) >= 0 ? 0.8 : PI - 0.8; // at rest: a three-quarter view
+  const want = going ? atan2(-dz, -dx) : rest;
+  const off = turnTo(duck.yaw, want);
+  const turn = clamp(off * 2.4, -2, 2) * (going ? 1 : 0.55);
+  duck.turn = lerp(duck.turn ?? 0, turn, 1 - Math.exp(-dt * 5));
+  duck.yaw += duck.turn * dt;
+  const wish = going && !duck.jump ? min(52, far * 1.1) * max(0.12, cos(off)) : 0;
+  duck.speed += (wish - duck.speed) * (1 - Math.exp(-dt * 1.7));
+  const paddle = 1 + sin(clock * 9) * 0.12;
+  duck.x += -cos(duck.yaw) * duck.speed * paddle * dt;
+  duck.z += -sin(duck.yaw) * duck.speed * paddle * dt;
+  duck.lean = lerp(duck.lean ?? 0, duck.turn * 0.035, 1 - Math.exp(-dt * 4));
+
+  // Head: watches the cursor, with sudden flicks of its own.
+  if (clock > duck.nextFlick) { duck.nextFlick = clock + 1.6 + rnd() * 3.5; duck.flick = rnd() < 0.4 ? 0 : (rnd() - 0.5) * 1.7; duck.tip = (rnd() - 0.5) * 0.22; }
+  let look = duck.flick;
+  const s = duck.screen;
+  if (awake && s) {
+    const [lx, ly] = [(pointer.x - s.x) / (s.r * 2), (pointer.y - s.y) / (s.r * 2)];
+    look = clamp(turnTo(duck.yaw, atan2(0.9, -lx)), -1, 1) * 0.75 + duck.flick * 0.2;
+    duck.gaze = { x: clamp(lx, -1, 1), y: clamp(ly, -1, 1) };
+  } else duck.gaze = { x: -cos(duck.yaw + duck.flick) * 0.6, y: 0.1 };
+  duck.head += (clamp(look, -1.15, 1.15) - duck.head) * (1 - Math.exp(-dt * 11));
+  duck.nod += (sin(clock * 9) * duck.speed * 0.0016 - duck.nod) * (1 - Math.exp(-dt * 10));
+  duck.roll += ((duck.tip ?? 0) - duck.roll) * (1 - Math.exp(-dt * 8));
+  duck.breath = sin(clock * 2);
+  if (clock > duck.nextBlink) duck.nextBlink = clock + (rnd() < 0.2 ? 0.28 : 2 + rnd() * 3), duck.blinkAt = clock;
+  duck.blink = max(0, 1 - abs(clock - (duck.blinkAt ?? -9) - 0.08) / 0.08);
+  if (clock > duck.nextShake) { duck.nextShake = clock + 5 + rnd() * 6; duck.shake = 1; }
+  duck.shake = max(0, duck.shake - dt * 1.5);
+  duck.quack = max(0, duck.quack - dt / 1.5);
+  if (duck.jump) { duck.jump += dt / 0.85; if (duck.jump >= 1) { duck.jump = 0; splash(1); } }
+
+  // Water.
+  for (const r of rings) r.age += dt;
+  while (rings.length && rings[0].age > 3.2) rings.shift();
+  for (const w of wake) w.age += dt;
+  while (wake.length && wake[0].age > 3.2) wake.shift();
+  const last = wake[wake.length - 1];
+  const stern = { x: duck.x + cos(duck.yaw) * 24, z: duck.z + sin(duck.yaw) * 24 };
+  if (!duck.jump && (!last || hypot(last.x - stern.x, last.z - stern.z) > 2.5))
+    wake.push({ ...stern, age: 0, nx: sin(duck.yaw), nz: -cos(duck.yaw), power: ease(duck.speed, 4, 28) });
+  if (!going && clock > (duck.nextRing ?? 0)) { duck.nextRing = clock + 1.5; ringAt(duck.x, duck.z, 1.5); }
+  for (const d of drops) { d.vy -= 190 * dt; d.x += d.vx * dt; d.z += d.vz * dt; d.y += d.vy * dt; }
+  for (let i = drops.length - 1; i >= 0; i--) if (drops[i].y < 0) { if (rnd() < 0.3) ringAt(drops[i].x, drops[i].z, 0.2); drops.splice(i, 1); }
+  for (const pad of pads) {
+    const [px, pz] = [pad.x - duck.x, pad.z - duck.z];
+    const gap = hypot(px, pz) || 1;
+    const push = pad.r + 42 - gap;
+    if (push > 0) { pad.x += px / gap * push * dt * 4; pad.z += pz / gap * push * dt * 4; }
+    pad.dip += ((push > 0 ? 1 : 0) - pad.dip) * dt * 4;
+  }
+}
+function draw() {
+  g.setTransform(ratio, 0, 0, ratio, 0, 0);
+  const t = clock;
+  drawSky(t); drawHills(); drawWater(t); drawRings(); drawWake();
+  const things = [
+    ...pads.map((p) => [p.z, () => drawPad(p, t)]),
+    ...reeds.map((r) => [r.z, () => drawReeds(r, t)]),
+    [duck.z, () => { drawFlies(t, false); drawDuck(t); }],
+  ];
+  things.sort((a, b) => b[0] - a[0]).forEach(([, paint]) => paint());
+  drawDrops(); drawFlies(t, true); drawFront(t); drawQuack();
+}
+
+// ── Input ──────────────────────────────────────────────────────────────────
+addEventListener('pointermove', (e) => { if (e.target === canvas) Object.assign(pointer, { x: e.clientX, y: e.clientY, last: clock }); });
+canvas.addEventListener('pointerdown', (e) => {
+  Object.assign(pointer, { x: e.clientX, y: e.clientY, last: clock });
+  const s = duck.screen;
+  if (s && hypot(e.clientX - s.x, e.clientY - s.y) < s.r) leap();
+  else if (e.clientY > horizon) { const p = unplace(e.clientX, e.clientY); ringAt(p.x, p.z, 1.2); }
+  if (CALM) draw();
+});
+const button = document.getElementById('sky');
+const label = () => { button.textContent = wantDay ? 'Bring the night' : 'Bring the sun'; };
+button.onclick = () => { wantDay = 1 - wantDay; label(); if (CALM) { day = wantDay; draw(); } };
+label();
+addEventListener('resize', () => { fit(); draw(); });
+fit();
+let before = performance.now();
+let running = !CALM; // with "reduce motion" on, a still picture
+function frame(now) {
+  if (!running) return;
+  step(min(0.05, (now - before) / 1000));
+  before = now;
+  draw();
+  requestAnimationFrame(frame);
+}
+draw();
+if (running) requestAnimationFrame(frame);
+window.VivPond = { duck, goal, pointer, step, draw, leap, stop: () => { running = false; }, setDay: (v) => { day = wantDay = v; label(); } };
+</script>
+</body>
+</html>

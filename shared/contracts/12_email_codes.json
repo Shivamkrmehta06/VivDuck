@@ -1,0 +1,117 @@
+{
+  "title": "Email codes",
+  "notes": "Signing up, logging in and resetting a password each need a 6-digit code sent by email. A code works once, for 10 minutes, with 5 tries. A new one can be asked for after 60 seconds, which stops the old one; at most 5 an hour per email for each purpose. Send the token on later requests as: Authorization: Bearer <token>.",
+  "verify": {
+    "method": "POST",
+    "path": "/auth/verify",
+    "notes": "Finishes /auth/register (201) or /auth/login (200).",
+    "request": {
+      "challenge_id": "c_5hJ2kQ",
+      "code": "123456"
+    },
+    "response": {
+      "token": "tok_3f9a1c",
+      "user": {
+        "id": "u_a1b2",
+        "name": "Alice Nguyen",
+        "email": "alice@example.com",
+        "role": "student"
+      }
+    }
+  },
+  "resend": {
+    "method": "POST",
+    "path": "/auth/resend",
+    "status": 202,
+    "request": {
+      "challenge_id": "c_5hJ2kQ"
+    },
+    "response": {
+      "challenge_id": "c_8mT4wZ",
+      "email": "alice@example.com"
+    }
+  },
+  "forgot": {
+    "method": "POST",
+    "path": "/auth/forgot",
+    "status": 202,
+    "notes": "The same answer whether or not the account exists.",
+    "request": {
+      "email": "alice@example.com"
+    },
+    "response": {
+      "challenge_id": "c_1pV7nB",
+      "email": "alice@example.com"
+    }
+  },
+  "reset": {
+    "method": "POST",
+    "path": "/auth/reset",
+    "notes": "Signs in here and signs every other device out.",
+    "request": {
+      "challenge_id": "c_1pV7nB",
+      "code": "123456",
+      "new_password": "at-least-8-chars"
+    },
+    "response": {
+      "token": "tok_3f9a1c",
+      "user": {
+        "id": "u_a1b2",
+        "name": "Alice Nguyen",
+        "email": "alice@example.com",
+        "role": "student"
+      }
+    }
+  },
+  "errors": [
+    {
+      "status": 400,
+      "meaning": "Not 6 digits, or a new password under 8 characters",
+      "body": {
+        "error": "The code has 6 digits."
+      }
+    },
+    {
+      "status": 401,
+      "meaning": "Wrong code",
+      "body": {
+        "error": "That code isn't right. Check the newest email from VivDuck."
+      }
+    },
+    {
+      "status": 409,
+      "meaning": "The email was registered meanwhile",
+      "body": {
+        "error": "An account with this email already exists."
+      }
+    },
+    {
+      "status": 410,
+      "meaning": "Expired, used, replaced, or out of tries",
+      "body": {
+        "error": "That code has expired or was already used. Ask for a new one."
+      }
+    },
+    {
+      "status": 429,
+      "meaning": "Asked again too soon, or 5 codes in an hour",
+      "body": {
+        "error": "Too many codes for this email. Please try again in an hour."
+      }
+    },
+    {
+      "status": 502,
+      "meaning": "The email could not be sent",
+      "body": {
+        "error": "We couldn't send the email. Check the address and try again in a minute."
+      }
+    },
+    {
+      "status": 503,
+      "meaning": "No email set up on this server",
+      "body": {
+        "error": "This server can't send emails yet, so nobody can sign in. Ask the admin to set up email."
+      }
+    }
+  ]
+}

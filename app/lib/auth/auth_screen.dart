@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
@@ -65,7 +66,10 @@ class AuthScreen extends StatefulWidget {
   State<AuthScreen> createState() => _AuthScreenState();
 }
 
-enum _Field { none, name, email, password }
+enum _Field { none, name, email, password, code }
+
+/// What the card shows: the form, or one of the steps done by email.
+enum _Step { form, code, forgot, reset }
 
 class _AuthScreenState extends State<AuthScreen> {
   final _form = GlobalKey<FormState>();
@@ -73,10 +77,14 @@ class _AuthScreenState extends State<AuthScreen> {
   final _email = TextEditingController();
   final _password = TextEditingController();
   final _invite = TextEditingController();
+  final _code = TextEditingController();
+  final _newPassword = TextEditingController();
   final _inviteFocus = FocusNode();
   final _nameFocus = FocusNode();
   final _emailFocus = FocusNode();
   final _passwordFocus = FocusNode();
+  final _codeFocus = FocusNode();
+  final _newPasswordFocus = FocusNode();
   final _pond = PondController();
   final _duckKey = GlobalKey();
   final _confetti = ConfettiController();
@@ -84,6 +92,11 @@ class _AuthScreenState extends State<AuthScreen> {
 
   late AuthMode _mode = widget.initialMode;
   late UserRole _role = widget.requiredRole ?? UserRole.student;
+  _Step _step = _Step.form;
+  var _stepForm = GlobalKey<FormState>();
+
+  /// The code last emailed.
+  PendingCode? _pending;
   bool _obscure = true;
   bool _busy = false;
   bool _success = false;
@@ -93,24 +106,33 @@ class _AuthScreenState extends State<AuthScreen> {
   int _jump = 0;
   int _modeHop = 0;
 
+  late final _watched = [
+    _nameFocus,
+    _emailFocus,
+    _passwordFocus,
+    _codeFocus,
+    _newPasswordFocus,
+  ];
+  late final _typed = [_name, _email, _password, _code, _newPassword];
+
   @override
   void initState() {
     super.initState();
-    for (final f in [_nameFocus, _emailFocus, _passwordFocus]) {
+    for (final f in _watched) {
       f.addListener(() => setState(() {}));
     }
-    for (final c in [_name, _email, _password]) {
+    for (final c in _typed) {
       c.addListener(_onType);
     }
   }
 
   @override
   void dispose() {
-    for (final c in [_name, _email, _password, _invite]) {
+    for (final c in [..._typed, _invite]) {
       c.dispose();
     }
     _inviteFocus.dispose();
-    for (final f in [_nameFocus, _emailFocus, _passwordFocus]) {
+    for (final f in _watched) {
       f.dispose();
     }
     _pond.dispose();
@@ -122,7 +144,7 @@ class _AuthScreenState extends State<AuthScreen> {
 
   /// Every keystroke drops a ripple near the duck and nudges its gaze.
   void _onType() {
-    final len = _name.text.length + _email.text.length + _password.text.length;
+    final len = _typed.fold(0, (n, c) => n + c.text.length);
     if (len != _lastLen) {
       _lastLen = len;
       final x = context.width >= 960
@@ -138,7 +160,10 @@ class _AuthScreenState extends State<AuthScreen> {
   _Field get _focused {
     if (_nameFocus.hasFocus) return _Field.name;
     if (_emailFocus.hasFocus) return _Field.email;
-    if (_passwordFocus.hasFocus) return _Field.password;
+    if (_passwordFocus.hasFocus || _newPasswordFocus.hasFocus) {
+      return _Field.password;
+    }
+    if (_codeFocus.hasFocus) return _Field.code;
     return _Field.none;
   }
 
@@ -152,11 +177,12 @@ class _AuthScreenState extends State<AuthScreen> {
     return DuckMood.idle;
   }
 
-  /// Eyes follow the caret while typing a name or email.
+  /// Eyes follow the caret while typing a name, email or code.
   Offset? _gaze(bool beside) {
     final c = switch (_focused) {
       _Field.name => _name,
       _Field.email => _email,
+      _Field.code => _code,
       _ => null,
     };
     if (c == null) return null;
@@ -182,7 +208,11 @@ class _AuthScreenState extends State<AuthScreen> {
             : "What's your email?";
       case _Field.password:
         return _obscure ? "I'm not looking." : 'Ooh, now I can see it…';
+      case _Field.code:
+        return _code.text.isEmpty ? 'Check your inbox.' : 'Keep going…';
       case _Field.none:
+        if (_step == _Step.forgot) return "Forgot it? Let's fix that.";
+        if (_step != _Step.form) return 'Check your inbox.';
         return _register ? 'Let\'s set up your account.' : 'Welcome back.';
     }
   }
@@ -199,28 +229,76 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   Future<void> _submit() async {
-    FocusScope.of(context).unfocus();
-    setState(() => _attempted = true);
-    if (!_form.currentState!.validate()) {
-      setState(() => _shake++);
-      return;
-    }
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    try {
-      final user = _register
-          ? await Auth.instance.register(
+    if (!_valid(_form)) return;
+    await _run(
+      () => _register
+          ? Auth.instance.register(
               name: _name.text,
               email: _email.text,
               password: _password.text,
               role: _role,
               inviteCode: _role == UserRole.teacher ? _invite.text : null,
             )
-          : await Auth.instance.login(_email.text, _password.text);
-      TextInput.finishAutofillContext();
+          : Auth.instance.login(_email.text, _password.text),
+      then: _Step.code,
+    );
+  }
+
+  Future<void> _submitStep() async {
+    if (_busy || _success || !_valid(_stepForm)) return;
+    await _run(
+      () => switch (_step) {
+        _Step.forgot => Auth.instance.forgot(_email.text),
+        _Step.reset => Auth.instance.reset(
+          _pending!,
+          _code.text,
+          _newPassword.text,
+        ),
+        _ => Auth.instance.verify(_pending!, _code.text),
+      },
+      then: _Step.reset,
+    );
+  }
+
+  void _show(_Step step, {PendingCode? pending}) {
+    setState(() {
+      _step = step;
+      _stepForm = GlobalKey<FormState>();
+      _pending = pending;
+      _error = null;
+      _attempted = false;
+    });
+    _code.clear();
+    _newPassword.clear();
+  }
+
+  bool _valid(GlobalKey<FormState> form) {
+    FocusScope.of(context).unfocus();
+    setState(() => _attempted = true);
+    if (form.currentState!.validate()) return true;
+    setState(() => _shake++);
+    return false;
+  }
+
+  /// Runs one request. Shows [then] when it emailed a code, or celebrates
+  /// when it signed the user in.
+  Future<void> _run(
+    Future<PendingCode?> Function() request, {
+    required _Step then,
+  }) async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final pending = await request();
       if (!mounted) return;
+      if (pending != null) {
+        setState(() => _busy = false);
+        _show(then, pending: pending);
+        return;
+      }
+      TextInput.finishAutofillContext();
       setState(() {
         _busy = false;
         _success = true;
@@ -232,16 +310,24 @@ class _AuthScreenState extends State<AuthScreen> {
       }
       await Future.delayed(const Duration(milliseconds: 1400));
       if (!mounted) return;
-      _continue(user);
+      _continue(Auth.instance.user!);
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _busy = false;
+        _attempted = false;
         _shake++;
         _error = e is ApiException
             ? e.message
             : 'Something went wrong. Please try again.';
       });
+      // A wrong code: ready to type it again.
+      if (_pending != null && e is ApiException && e.status == 401) {
+        _code.clear();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _codeFocus.requestFocus();
+        });
+      }
     }
   }
 
@@ -288,41 +374,65 @@ class _AuthScreenState extends State<AuthScreen> {
       signal: _shake,
       child: _GlassCard(
         solid: in3D,
-        child: _FormBody(
-          formKey: _form,
-          autovalidate: _attempted,
-          mode: _mode,
-          modeHop: _modeHop,
-          role: _role,
-          lockedRole: widget.requiredRole,
-          name: _name,
-          email: _email,
-          password: _password,
-          invite: _invite,
-          inviteFocus: _inviteFocus,
-          nameFocus: _nameFocus,
-          emailFocus: _emailFocus,
-          passwordFocus: _passwordFocus,
-          obscure: _obscure,
-          busy: _busy,
-          success: _success,
-          error: _error,
-          onMode: _switchMode,
-          onRole: (r) => setState(() => _role = r),
-          onToggleObscure: () => setState(() => _obscure = !_obscure),
-          onSubmit: _submit,
-          onDemo: _useDemo,
-        ),
+        child: _step != _Step.form
+            ? _StepBody(
+                key: ValueKey((_step, _pending?.id)),
+                formKey: _stepForm,
+                step: _step,
+                pending: _pending,
+                autovalidate: _attempted,
+                email: _email,
+                code: _code,
+                password: _newPassword,
+                emailFocus: _emailFocus,
+                codeFocus: _codeFocus,
+                passwordFocus: _newPasswordFocus,
+                obscure: _obscure,
+                busy: _busy,
+                success: _success,
+                error: _error,
+                onToggleObscure: () => setState(() => _obscure = !_obscure),
+                onSubmit: _submitStep,
+                onResend: () =>
+                    _run(() => Auth.instance.resend(_pending!), then: _step),
+                onBack: () => _show(_Step.form),
+              )
+            : _FormBody(
+                formKey: _form,
+                autovalidate: _attempted,
+                mode: _mode,
+                modeHop: _modeHop,
+                role: _role,
+                lockedRole: widget.requiredRole,
+                name: _name,
+                email: _email,
+                password: _password,
+                invite: _invite,
+                inviteFocus: _inviteFocus,
+                nameFocus: _nameFocus,
+                emailFocus: _emailFocus,
+                passwordFocus: _passwordFocus,
+                obscure: _obscure,
+                busy: _busy,
+                success: _success,
+                error: _error,
+                onMode: _switchMode,
+                onRole: (r) => setState(() => _role = r),
+                onToggleObscure: () => setState(() => _obscure = !_obscure),
+                onSubmit: _submit,
+                onForgot: () => _show(_Step.forgot),
+                onDemo: _useDemo,
+              ),
       ),
     );
 
-    Widget duck({bool in3D = false}) => Duck(
+    Widget duck() => Duck(
       size: wide ? 300 : 150,
       mood: _mood,
       gaze: _gaze(wide),
       shakeSignal: _shake,
       jumpSignal: _jump,
-      ripples: !wide || in3D,
+      ripples: !wide,
     );
 
     return Scaffold(
@@ -334,6 +444,11 @@ class _AuthScreenState extends State<AuthScreen> {
                 controller: _pond,
                 duckKey: _duckKey,
                 duckSize: 300,
+                roam: (context.width * 0.09).clamp(0, 180),
+                mood: _mood,
+                gaze: _gaze(wide),
+                shakeSignal: _shake,
+                jumpSignal: _jump,
                 ripples: true,
                 scrim: LinearGradient(
                   begin: Alignment.topCenter,
@@ -351,7 +466,7 @@ class _AuthScreenState extends State<AuthScreen> {
                     line: _line,
                     duck: KeyedSubtree(
                       key: _duckKey,
-                      child: duck(in3D: in3D),
+                      child: PondDuckSpot(child: duck()),
                     ),
                     card: card(in3D: in3D),
                   ),
@@ -466,7 +581,7 @@ class _WideLayout extends StatelessWidget {
                     ),
                   ),
                   const Spacer(),
-                  SpeechBubble(text: line),
+                  WithPondDuck(child: SpeechBubble(text: line)),
                   const SizedBox(height: 6),
                   duck,
                   SizedBox(height: surfaceFromBottom - 300 * 0.16),
@@ -740,7 +855,7 @@ class _FormBody extends StatelessWidget {
   final String? error;
   final ValueChanged<AuthMode> onMode;
   final ValueChanged<UserRole> onRole;
-  final VoidCallback onToggleObscure, onSubmit;
+  final VoidCallback onToggleObscure, onSubmit, onForgot;
   final Future<void> Function(String email, String password) onDemo;
 
   const _FormBody({
@@ -766,6 +881,7 @@ class _FormBody extends StatelessWidget {
     required this.onRole,
     required this.onToggleObscure,
     required this.onSubmit,
+    required this.onForgot,
     required this.onDemo,
   });
 
@@ -865,67 +981,32 @@ class _FormBody extends StatelessWidget {
                 autocorrect: false,
                 autofillHints: const [AutofillHints.email],
                 decoration: const InputDecoration(hintText: 'you@school.edu'),
-                validator: (v) {
-                  final t = v?.trim() ?? '';
-                  if (t.isEmpty) return 'Enter your email';
-                  if (!RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(t)) {
-                    return "That doesn't look like an email";
-                  }
-                  return null;
-                },
+                validator: _emailProblem,
               ),
             ),
             const SizedBox(height: 16),
             const _Label('Password'),
             const SizedBox(height: 8),
-            _GlowField(
+            _PasswordField(
+              controller: password,
               focus: passwordFocus,
-              icon: Icons.lock_outline_rounded,
-              child: TextFormField(
-                controller: password,
-                focusNode: passwordFocus,
-                enabled: !busy,
-                obscureText: obscure,
-                textInputAction: TextInputAction.done,
-                onFieldSubmitted: (_) => onSubmit(),
-                autofillHints: [
-                  _register
-                      ? AutofillHints.newPassword
-                      : AutofillHints.password,
-                ],
-                decoration: InputDecoration(
-                  hintText: _register
-                      ? 'At least 8 characters'
-                      : 'Your password',
-                  suffixIcon: IconButton(
-                    tooltip: obscure ? 'Show password' : 'Hide password',
-                    onPressed: onToggleObscure,
-                    icon: AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 200),
-                      transitionBuilder: (c, a) =>
-                          ScaleTransition(scale: a, child: c),
-                      child: Icon(
-                        obscure
-                            ? Icons.visibility_outlined
-                            : Icons.visibility_off_outlined,
-                        key: ValueKey(obscure),
-                      ),
-                    ),
-                  ),
-                ),
-                validator: (v) {
-                  if (v == null || v.isEmpty) return 'Enter your password';
-                  if (_register && v.length < 8) {
-                    return 'Use at least 8 characters';
-                  }
-                  return null;
-                },
-              ),
+              isNew: _register,
+              obscure: obscure,
+              busy: busy,
+              onToggleObscure: onToggleObscure,
+              onSubmit: onSubmit,
             ),
             if (_register) ...[
               const SizedBox(height: 10),
               _StrengthMeter(controller: password),
-            ],
+            ] else if (!Auth.instance.isDemo)
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  onPressed: busy ? null : onForgot,
+                  child: const Text('Forgot password?'),
+                ),
+              ),
             AnimatedSize(
               duration: const Duration(milliseconds: 220),
               child: error == null
@@ -968,6 +1049,280 @@ class _FormBody extends StatelessWidget {
       ),
     );
   }
+}
+
+String? _emailProblem(String? v) {
+  final t = v?.trim() ?? '';
+  if (t.isEmpty) return 'Enter your email';
+  if (!RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(t)) {
+    return "That doesn't look like an email";
+  }
+  return null;
+}
+
+class _PasswordField extends StatelessWidget {
+  final TextEditingController controller;
+  final FocusNode focus;
+
+  /// Being chosen now, rather than one the user already has.
+  final bool isNew;
+  final bool obscure, busy;
+  final VoidCallback onToggleObscure, onSubmit;
+  const _PasswordField({
+    required this.controller,
+    required this.focus,
+    required this.isNew,
+    required this.obscure,
+    required this.busy,
+    required this.onToggleObscure,
+    required this.onSubmit,
+  });
+
+  @override
+  Widget build(BuildContext context) => _GlowField(
+    focus: focus,
+    icon: Icons.lock_outline_rounded,
+    child: TextFormField(
+      controller: controller,
+      focusNode: focus,
+      enabled: !busy,
+      obscureText: obscure,
+      textInputAction: TextInputAction.done,
+      onFieldSubmitted: (_) => onSubmit(),
+      autofillHints: [
+        isNew ? AutofillHints.newPassword : AutofillHints.password,
+      ],
+      decoration: InputDecoration(
+        hintText: isNew ? 'At least 8 characters' : 'Your password',
+        suffixIcon: IconButton(
+          tooltip: obscure ? 'Show password' : 'Hide password',
+          onPressed: onToggleObscure,
+          icon: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 200),
+            transitionBuilder: (c, a) => ScaleTransition(scale: a, child: c),
+            child: Icon(
+              obscure
+                  ? Icons.visibility_outlined
+                  : Icons.visibility_off_outlined,
+              key: ValueKey(obscure),
+            ),
+          ),
+        ),
+      ),
+      validator: (v) {
+        if (v == null || v.isEmpty) return 'Enter your password';
+        if (isNew && v.length < 8) return 'Use at least 8 characters';
+        return null;
+      },
+    ),
+  );
+}
+
+/// The steps done by email: entering the code, asking for one after
+/// forgetting the password, and choosing a new password with it.
+class _StepBody extends StatelessWidget {
+  final GlobalKey<FormState> formKey;
+  final _Step step;
+  final PendingCode? pending;
+  final TextEditingController email, code, password;
+  final FocusNode emailFocus, codeFocus, passwordFocus;
+  final bool autovalidate, obscure, busy, success;
+  final String? error;
+  final VoidCallback onToggleObscure, onSubmit, onResend, onBack;
+
+  const _StepBody({
+    super.key,
+    required this.formKey,
+    required this.step,
+    required this.pending,
+    required this.autovalidate,
+    required this.email,
+    required this.code,
+    required this.password,
+    required this.emailFocus,
+    required this.codeFocus,
+    required this.passwordFocus,
+    required this.obscure,
+    required this.busy,
+    required this.success,
+    required this.error,
+    required this.onToggleObscure,
+    required this.onSubmit,
+    required this.onResend,
+    required this.onBack,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final to = pending?.email;
+    final (title, body, action) = switch (step) {
+      _Step.forgot => (
+        'Forgot your password?',
+        "Enter your account's email and we'll send you a code to choose a new one.",
+        'Send the code',
+      ),
+      _Step.reset => (
+        'Choose a new password',
+        'If $to has an account, a 6-digit code is on its way there. Look in Spam too.',
+        'Save and sign in',
+      ),
+      _ => (
+        'Check your email',
+        'We sent a 6-digit code to $to. Look in Spam too.',
+        'Continue',
+      ),
+    };
+    return Form(
+      key: formKey,
+      autovalidateMode: autovalidate
+          ? AutovalidateMode.onUserInteraction
+          : AutovalidateMode.disabled,
+      child: FadeSlideIn(
+        child: AutofillGroup(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(title, style: context.text.headlineSmall),
+              const SizedBox(height: 8),
+              Text(body, style: TextStyle(color: context.inkSoft, height: 1.5)),
+              const SizedBox(height: 22),
+              if (step == _Step.forgot) ...[
+                const _Label('Email'),
+                const SizedBox(height: 8),
+                _GlowField(
+                  focus: emailFocus,
+                  icon: Icons.alternate_email_rounded,
+                  child: TextFormField(
+                    controller: email,
+                    focusNode: emailFocus,
+                    autofocus: true,
+                    enabled: !busy,
+                    keyboardType: TextInputType.emailAddress,
+                    textInputAction: TextInputAction.done,
+                    onFieldSubmitted: (_) => onSubmit(),
+                    autocorrect: false,
+                    autofillHints: const [AutofillHints.email],
+                    decoration: const InputDecoration(
+                      hintText: 'you@school.edu',
+                    ),
+                    validator: _emailProblem,
+                  ),
+                ),
+              ] else ...[
+                const _Label('6-digit code'),
+                const SizedBox(height: 8),
+                _GlowField(
+                  focus: codeFocus,
+                  icon: Icons.mark_email_read_outlined,
+                  child: TextFormField(
+                    controller: code,
+                    focusNode: codeFocus,
+                    autofocus: true,
+                    enabled: !busy,
+                    keyboardType: TextInputType.number,
+                    textInputAction: TextInputAction.done,
+                    autofillHints: const [AutofillHints.oneTimeCode],
+                    inputFormatters: [
+                      FilteringTextInputFormatter.digitsOnly,
+                      LengthLimitingTextInputFormatter(6),
+                    ],
+                    style: const TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 6,
+                    ),
+                    onChanged: (v) {
+                      if (v.length < 6) return;
+                      step == _Step.reset
+                          ? passwordFocus.requestFocus()
+                          : onSubmit();
+                    },
+                    onFieldSubmitted: (_) => onSubmit(),
+                    validator: (v) =>
+                        v?.length == 6 ? null : 'Enter all 6 digits',
+                  ),
+                ),
+              ],
+              if (step == _Step.reset) ...[
+                const SizedBox(height: 16),
+                const _Label('New password'),
+                const SizedBox(height: 8),
+                _PasswordField(
+                  controller: password,
+                  focus: passwordFocus,
+                  isNew: true,
+                  obscure: obscure,
+                  busy: busy,
+                  onToggleObscure: onToggleObscure,
+                  onSubmit: onSubmit,
+                ),
+                const SizedBox(height: 10),
+                _StrengthMeter(controller: password),
+              ],
+              if (error != null) ...[
+                const SizedBox(height: 16),
+                _ErrorBanner(message: error!),
+              ],
+              const SizedBox(height: 22),
+              _SubmitButton(
+                label: action,
+                busy: busy,
+                success: success,
+                onPressed: onSubmit,
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                children: [
+                  TextButton(
+                    onPressed: busy || success ? null : onBack,
+                    child: const Text('Back'),
+                  ),
+                  if (step != _Step.forgot)
+                    _ResendButton(onPressed: busy || success ? null : onResend),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// "Send a new code", which the server allows a minute after the last one.
+class _ResendButton extends StatefulWidget {
+  final VoidCallback? onPressed;
+  const _ResendButton({required this.onPressed});
+
+  @override
+  State<_ResendButton> createState() => _ResendButtonState();
+}
+
+class _ResendButtonState extends State<_ResendButton> {
+  int _wait = 60;
+  late final Timer _timer = Timer.periodic(const Duration(seconds: 1), (t) {
+    setState(() => _wait--);
+    if (_wait <= 0) t.cancel();
+  });
+
+  @override
+  void initState() {
+    super.initState();
+    _timer;
+  }
+
+  @override
+  void dispose() {
+    _timer.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => TextButton(
+    onPressed: _wait > 0 ? null : widget.onPressed,
+    child: Text(_wait > 0 ? 'New code in $_wait s' : 'Send a new code'),
+  );
 }
 
 /// Log in / Register switch where a little duck swims to the selected side.
@@ -1211,7 +1566,7 @@ class _SubmitButton extends StatelessWidget {
                   key: ValueKey(label),
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Text(label),
+                    Flexible(child: Text(label)),
                     const SizedBox(width: 8),
                     const Icon(Icons.arrow_forward_rounded),
                   ],
